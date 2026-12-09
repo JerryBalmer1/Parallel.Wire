@@ -1,0 +1,5 @@
+.git
+dist
+*.exe
+.vscode
+.idea
