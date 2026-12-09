@@ -117,6 +117,89 @@ ignored. Invalid or oversize lines become a daemon `wire.invalid_event`.
 * `session.create` accepts `paused:true`: the session and its child start, but the
   byte streams are not opened until `session.start{session}`, so a client can
   subscribe first and lose no output (stream subscriptions are live-only). An
-  unstarted paused session is ended by the daemon after 8 s (`kill_timeout`).
+  unstarted paused session is ended by the daemon after 8 s (`start_timeout`).
 * Error codes: -32001 not found, -32602 invalid, -32002 not running, -32003
   limit reached, -32004 manager closed, -32000 other.
+
+## Run 3 additions (JSON-RPC; the shim protocol is unchanged, still v1)
+
+### Re-attach: `stream.subscribe` with `snapshot:true`
+
+`stream.subscribe{session, stream:"pty", snapshot:true}` (pty only; ErrInvalid
+otherwise) returns `{subscription, snapshot}`. The daemon takes the screen
+snapshot and registers the subscriber under the session lock, so the stream
+continues exactly after the snapshot: no gap, no duplicate. The response is
+queued before any `stream.data` notification. Snapshots work with
+`record.output=false` (the screen model is always fed). `wire attach` uses it
+and repaints the screen before going live.
+
+### Snapshot hash
+
+`Snapshot.hash` is the hex sha256 of: for each line, the line's bytes then
+`\n`; then the bytes `\0cursor:<x>,<y>`. Cols and rows are not hashed. Clients
+can call `wire.Snapshot.ComputeHash()`.
+
+### `session.wait`
+
+Params `{session, text?, regex?, stable_ms?, hash_not?, exited?, timeout_ms}`;
+result `{matched, timed_out, condition?, snapshot?}`.
+
+* At least one condition; the first to hold wins (OR). `text`, `regex`,
+  `stable_ms`, `hash_not` need a pty session (-32602 otherwise); `exited` works
+  for exec and pty.
+* "Screen text" is the snapshot lines joined by `\n`. `text` is a substring
+  test; `regex` is RE2 (Go `regexp`), at most 1024 bytes (else -32602).
+* `stable_ms`: the screen has not changed for that long, counted from the start
+  of the wait or from the last change. `hash_not`: the current snapshot hash
+  differs from the given one (true at once if it already does).
+* Conditions are checked when the wait starts, then on every screen change,
+  resize and session end; timers cover `stable_ms` and `timeout_ms`. Never polling.
+* `timeout_ms` 0 means 30 s; the maximum is 10 min (else -32602). On timeout:
+  `{matched:false, timed_out:true}`. If the session ends first without any
+  condition holding (and `exited` was not asked for): `matched` and `timed_out`
+  both false. `snapshot` is the screen at return time (pty only).
+* A wait must not block the connection: the server answers it asynchronously
+  and other requests on the same connection keep being served. Closing the
+  connection cancels its waits.
+* On a finished session that has left memory the conditions are evaluated once
+  against the snapshot rebuilt from `pty.cast` (`not_recorded` if there is none).
+
+### Recording options
+
+`session.create` accepts `record:{output,input,events}` (each optional; absent
+= daemon default, built-in defaults true/false/true; the daemon takes
+`--record-output`, `--record-input`, `--record-events` bool flags).
+`Info.record` and `meta.json` state what was recorded: `{output,input,events}`.
+meta.json is always written.
+
+* `output` on: `pty.cast` "o" records (pty) / `stdout.log`, `stderr.log` (+ `.idx`)
+  (exec). Off: none of those files; live streams and snapshots still work.
+* `input` on: pty input as asciicast `"i"` records in `pty.cast`; exec stdin
+  bytes to `stdin.log` + `stdin.log.idx` (same 16-byte index format). Never
+  recorded unless asked. For a pty session `pty.cast` exists when output OR
+  input is on and holds only the enabled kinds (plus `"r"` resize records);
+  a header-only cast is valid.
+* `events` off: no `events.ndjson`; live event subscriptions work (seq still
+  counts); `from_seq >= 1` replay, including the disk fallback for finished
+  sessions, fails with -32005 (`ErrNotRecorded`). A snapshot of a finished,
+  evicted session needs `pty.cast` with output recorded, else -32005.
+  Startup recovery of a session left running does not create `events.ndjson`
+  for a session that never recorded events (it still rewrites meta.json).
+
+### Error codes
+
+-32005 `not_recorded` (`ErrNotRecorded`) added to the list above.
+
+### Other
+
+* A paused session never started ends with `session.killed{reason:"start_timeout"}`
+  (was `kill_timeout`).
+* The transport is named `container` (envelope `transport` field and
+  `Info.transport`). `--transport podman|docker` remain CLI aliases: they select
+  the container transport and set the runtime.
+* `wire version --json` prints `{"version","proto_version","os","arch"}`
+  (`wire.VersionInfo`). The container transport's preflight runs
+  `<rt> exec <ctr> <wire> version --json` and fails with a clear error on a
+  `proto_version` mismatch (or when the output is not that JSON: an old binary).
+* Windows: the socket's parent directory, if the daemon creates it, gets an ACL (protected from the parent; the current-user entry is inherited by files created inside)
+  that grants access only to the current user.

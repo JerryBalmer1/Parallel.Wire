@@ -37,7 +37,7 @@ func TestNoHeavyDependencies(t *testing.T) {
 func TestRPCErrorIs(t *testing.T) {
 	cases := map[error]int{
 		ErrNotFound: CodeNotFound, ErrInvalid: CodeInvalidParams, ErrNotRunning: CodeNotRunning,
-		ErrLimit: CodeLimit, ErrClosed: CodeClosed,
+		ErrLimit: CodeLimit, ErrClosed: CodeClosed, ErrNotRecorded: CodeNotRecorded,
 	}
 	for sentinel, code := range cases {
 		if CodeFor(sentinel) != code {

@@ -4,10 +4,132 @@ Parallel.Wire (`wire`) **observes, records and remote-controls** processes runni
 inside a container (or other remote environment). It is not a policy engine:
 containment is the container runtime's job. See [docs/trust-model.md](docs/trust-model.md).
 
+Parallel.Wire has not been security-audited. See [Security](#security).
+
 A host-side **daemon** talks to a tiny in-container **shim** over a single byte
 pipe (for example `podman exec -i`). Sessions (a pty or plain exec process) are
 spawned by the shim, their byte streams and an event channel are recorded by the
 daemon, and clients drive them through a local JSON-RPC unix socket.
+
+## Platforms
+
+| platform | what runs | status |
+|----------|-----------|--------|
+| Linux amd64, arm64 | shim, daemon, CLI | supported; tested in containers |
+| Windows amd64 | daemon and CLI, controlling containers (docker or podman) | supported; tested |
+| macOS arm64 | builds only | untested, unsupported |
+
+The shim is Linux-only: it runs inside the container. On Windows and macOS
+`wire shim` prints "linux only" and exits 2.
+
+## Quickstart (Windows, PowerShell, docker or podman)
+
+You need docker or podman, [Invoke-Build](https://github.com/nightroman/Invoke-Build)
+(`Install-Module InvokeBuild -Scope CurrentUser`) and git. The build runs Go inside a
+container, so no local Go install is needed.
+
+1. Clone and build. This produces `dist\windows-amd64\wire.exe` and the Linux
+   binaries `dist\linux-amd64\wire` and `dist\linux-arm64\wire`:
+
+   ```powershell
+   git clone https://github.com/JerryBalmer1/parallel.wire
+   cd parallel.wire
+   Invoke-Build Build
+   ```
+
+   (The release zip `parallel.wire_<version>_windows_amd64.zip` holds only `wire.exe`.
+   `--push-shim` needs the Linux binaries as well, so either build from source as
+   above or unzip the matching Linux release zip so that `linux-amd64\wire` ends up
+   next to the Windows binary directory, and pass that directory as `--shim-dir`.)
+
+2. Start a container. Any image works; the Linux `wire` is copied into it for you:
+
+   ```powershell
+   docker run -d --name demo alpine:3 sleep 3600     # or: podman run ...
+   ```
+
+3. Start the daemon in its own terminal tab and leave it running. `--push-shim`
+   copies the matching Linux binary (looked up in `--shim-dir`, here `dist`) to
+   `/wire` in the container, verifies it with `wire version --json`, then starts the
+   shim there. Use `--runtime podman` for podman:
+
+   ```powershell
+   $s = "$env:TEMP\wire"
+   .\dist\windows-amd64\wire.exe daemon --transport container --container demo --runtime docker `
+       --push-shim --shim-dir dist --socket "$s\run\wire.sock" --state-dir "$s\state"
+   ```
+
+   Without `--socket` the default is `%LOCALAPPDATA%\wire\wire.sock`
+   (`<UserCacheDir>\wire\wire.sock`), or `$XDG_RUNTIME_DIR/wire/wire.sock` when that
+   variable is set. The socket gets its own directory (`run`) so the daemon creates it and restricts it to your user; every client command below takes `--socket`; without it the
+   default path is used.
+
+4. In a second tab, run a command in the container. Output goes to stdout and
+   stderr, `wire: session <id>` goes to stderr, and the exit code is the child's:
+
+   ```powershell
+   $s = "$env:TEMP\wire"
+   .\dist\windows-amd64\wire.exe run --socket "$s\run\wire.sock" -- sh -c "echo hi"
+   ```
+
+5. Replay the session's events (NDJSON; `session.started` is seq 1) with the id
+   printed in step 4:
+
+   ```powershell
+   .\dist\windows-amd64\wire.exe events --socket "$s\run\wire.sock" --from-seq 1 <session-id>
+   ```
+
+6. A pty session: create one and attach (detach with Ctrl-]; re-attach with
+   `wire attach <id>`, `wire attach --list` lists sessions):
+
+   ```powershell
+   .\dist\windows-amd64\wire.exe attach --socket "$s\run\wire.sock" --new -- sh
+   ```
+
+7. Wait for screen text. In a third tab start a pty session with a chosen id (`wire
+   run --pty` takes your terminal as the session's stdin until the child exits),
+   and from the second tab wait for its text:
+
+   ```powershell
+   .\dist\windows-amd64\wire.exe run --socket "$s\run\wire.sock" --pty --id demo1 -- sh -c "sleep 3; echo build ok; sleep 30"
+   .\dist\windows-amd64\wire.exe wait --socket "$s\run\wire.sock" --text "build ok" --timeout-ms 20000 demo1
+   ```
+
+   `wire wait` exits 0 when matched (it prints the screen lines), 124 on timeout.
+
+8. Clean up: Ctrl-C the daemon, then `docker rm -f demo`. Recordings are under
+   `$s\state\sessions\<id>\`.
+
+`--push-shim` needs a Linux binary for the container's architecture (`linux-amd64` or
+`linux-arm64`) in `--shim-dir`, or next to the `wire` executable in the `dist/`
+layout (`<dir>/linux-amd64/wire`, `<dir>/linux-arm64/wire`); without a match the
+daemon fails with a clear error. The copy is skipped when the binary already in the
+container is identical (same version).
+
+The container transport works with the container's networking disabled (`--network none`); verified by `Invoke-Build TestContainer` on podman and docker.
+
+## Install as a library
+
+Once `v0.1.0` is tagged (it is not published yet):
+
+```
+go get github.com/jerrybalmer1/parallel.wire@v0.1.0
+```
+
+* `github.com/jerrybalmer1/parallel.wire/wire`: client for the daemon's socket and
+  the shared types. Standard library only (enforced by a test in `wire/deps_test.go`).
+* `github.com/jerrybalmer1/parallel.wire/wire/engine`: the engine in your process
+  (see below). It links no Docker or Podman library; the container transport runs the
+  `docker`/`podman` CLI.
+* `github.com/jerrybalmer1/parallel.wire/wire/engine/transporttest`: conformance
+  suite for your own `engine.Transport`.
+
+## Security
+
+Parallel.Wire has not been security-audited. Read
+[docs/trust-model.md](docs/trust-model.md) for what it does and does not protect
+(it observes and records; containment is the container runtime's job) and
+[SECURITY.md](SECURITY.md) for how to report a vulnerability.
 
 ## Architecture
 
@@ -33,7 +155,7 @@ The daemon is the yamux client and the only side that opens streams. Details:
 ```
 wire shim                      # runs in the container; speaks the protocol on stdio (linux only)
 wire daemon [--state-dir D] [--socket S] [--transport local|container|podman|docker] [--container C]
-            [--wire-path P] [--runtime R] [--record-output BOOL] [--record-input BOOL] [--record-events BOOL]
+            [--wire-path P] [--runtime R] [--push-shim] [--shim-dir DIR] [--record-output BOOL] [--record-input BOOL] [--record-events BOOL]
 wire attach [--socket S] [--detach-key K] [--new] [--cols N] [--rows N] [--list] [-- cmd args...] | [id]
 wire emit   [--stream NAME] [--type TYPE] [--json]
 wire run    [--socket S] [--pty] [--cols N] [--rows N] [--id ID]
@@ -79,7 +201,17 @@ wire version --json
 * `local`: the shim as a local child process (Linux host only).
 * `container`: `<runtime> exec -i <container> <wire-path> shim`. `--container` names
   the container, `--wire-path` the binary inside it (default `/wire`), `--runtime`
-  `podman` or `docker`.
+  `podman` or `docker`. On Windows the daemon also finds podman in its default
+  install locations (for example `C:\Program Files\RedHat\Podman\podman.exe`)
+  when it is not on PATH.
+* `--push-shim` (Go: `engine.ContainerOptions{PushShim, ShimDir}`): before starting
+  the shim, detect the container's architecture, copy the matching Linux `wire`
+  binary into the container at the wire path (no bind mount), make it executable
+  and verify it with `wire version --json`. The copy is skipped when the binary
+  there is identical (same version). The binaries are looked up next to the
+  daemon's executable (`<dir>/linux-amd64/wire`, `<dir>/linux-arm64/wire`, the
+  `dist/` layout) or in `--shim-dir`. With no matching binary the daemon fails
+  with a clear error.
 * `podman` and `docker` are aliases for `container` that also set `--runtime`
   (`--transport docker` = `--transport container --runtime docker`).
 
@@ -227,8 +359,57 @@ if err := eng.Start(ctx, info.ID); err != nil { log.Fatal(err) }
 for item := range sub.C { os.Stdout.Write(item.Data) }
 ```
 
+A complete program that pushes the Linux binary into a running container and runs a
+command, with no daemon (`dist` is the build output directory holding `linux-amd64/wire`
+and `linux-arm64/wire`):
+
+```go
+package main
+
+import (
+	"context"
+	"log"
+	"os"
+
+	"github.com/jerrybalmer1/parallel.wire/wire"
+	"github.com/jerrybalmer1/parallel.wire/wire/engine"
+)
+
+func main() {
+	tr := engine.ContainerTransport(engine.ContainerOptions{
+		Container: "demo",
+		Runtime:   "docker", // or "podman"
+		PushShim:  true,
+		ShimDir:   "dist",
+	})
+	eng, err := engine.New(engine.Options{StateDir: "state", Transport: tr})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer eng.Close()
+
+	ctx := context.Background()
+	info, err := eng.Create(ctx, wire.CreateParams{
+		Kind: "exec", Argv: []string{"sh", "-c", "echo hello"}, Paused: true,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	sub, err := eng.SubscribeStream(ctx, info.ID, "stdout")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := eng.Start(ctx, info.ID); err != nil {
+		log.Fatal(err)
+	}
+	for item := range sub.C {
+		os.Stdout.Write(item.Data)
+	}
+}
+```
+
 Transports: `engine.LocalTransport(exe)` (shim as a local child process),
-`engine.ContainerTransport(engine.ContainerOptions{Container, WirePath, Runtime})`
+`engine.ContainerTransport(engine.ContainerOptions{Container, WirePath, Runtime, PushShim, ShimDir})`
 and `engine.PipeTransport(open)`. `engine.Options` also takes `StateDir`,
 `TransportName` (what `Info.transport` reports), `Logger`, `MaxSessions`,
 `SubBuffer`, `KillGrace`, `ExitDrain`, `MaxFinished`, `FinishedTTL` and
@@ -273,8 +454,8 @@ Windows and on Linux. The shim is Linux-only (it runs in the container).
   `--transport local` runs the shim as a local child process, needs a Linux host and
   fails at startup otherwise.
 * The API is a unix-domain socket on Windows too. Mode bits are a no-op there; the
-  boundary is an ACL the daemon sets on the socket's directory when it creates it (protected, no
-  inheritance): only the current user has access. A directory that already exists
+  boundary is an ACL the daemon sets on the socket's directory when it creates it
+  (protected, inheritable for the current user): only the current user has access. A directory that already exists
   (for example one given with `--socket`) is not touched: make sure only you can reach it.
 * `wire attach` on Windows enables VT input and output processing on the console and
   restores the original console modes on exit.
@@ -332,9 +513,24 @@ Invoke-Build ?             # list tasks
 | linux/amd64 | `dist/linux-amd64/wire` | full (shim, daemon, attach, emit) |
 | linux/arm64 | `dist/linux-arm64/wire` | full |
 | windows/amd64 | `dist/windows-amd64/wire.exe` | daemon/attach/emit; `wire shim` prints "linux only" and exits 2 |
-| darwin/arm64 | `dist/darwin-arm64/wire` | daemon/attach/emit; `wire shim` prints "linux only" and exits 2 |
+| darwin/arm64 | `dist/darwin-arm64/wire` | builds only; untested, unsupported; `wire shim` prints "linux only" and exits 2 |
 
 Linux binaries are static (CGO off), so they run in minimal images such as alpine.
+
+## Release
+
+`Invoke-Build Release` builds the targets above and packs them into zips under
+`dist/release/`, named `parallel.wire_<version>_<os>_<arch>.zip` (for example
+`parallel.wire_<version>_windows_amd64.zip`), together with `parallel.wire_<version>_checksums.txt` (SHA-256, `sha256sum` format).
+Each zip holds the binary for its own OS and architecture only, so the Windows zip
+contains just `wire.exe`.
+
+Verify a download on Windows (PowerShell): compute the hash and compare it with the
+line for that zip in the checksums file:
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\parallel.wire_<version>_windows_amd64.zip
+```
 
 ## Package layout
 

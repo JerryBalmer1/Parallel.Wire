@@ -16,6 +16,30 @@ import (
 
 type containerT struct {
 	container, wirePath, runtime string
+	pushShim                     bool
+	shimDir                      string
+}
+
+// ContainerConfig configures NewContainerConfig.
+type ContainerConfig struct {
+	Container string // container name or id
+	WirePath  string // wire binary path inside the container; "" = /wire
+	Runtime   string // docker/podman name or path; "" = detect
+	// PushShim: before starting the shim, detect the container's architecture,
+	// copy the matching linux wire binary to WirePath, make it executable and
+	// verify it with `version --json`. The copy is skipped when WirePath already
+	// reports the same version.
+	PushShim bool
+	// ShimDir is where the linux binaries are searched (linux-amd64/wire,
+	// linux-arm64/wire, or wire-linux-<arch>); "" = next to the running executable.
+	ShimDir string
+}
+
+// NewContainerConfig is NewContainer with every option.
+func NewContainerConfig(c ContainerConfig) Transport {
+	t := NewContainer(c.Container, c.WirePath, c.Runtime).(*containerT)
+	t.pushShim, t.shimDir = c.PushShim, c.ShimDir
+	return t
 }
 
 // preflightTimeout bounds the `<rt> exec <ctr> <wire> version --json` check.
@@ -40,7 +64,7 @@ func (p *containerT) Start(ctx context.Context) (io.ReadWriteCloser, error) {
 	if rt == "" {
 		var lastErr error
 		for _, c := range []string{"podman", "docker"} {
-			path, err := exec.LookPath(c)
+			path, err := lookRuntime(c)
 			if err == nil {
 				rt = path
 				break
@@ -48,12 +72,18 @@ func (p *containerT) Start(ctx context.Context) (io.ReadWriteCloser, error) {
 			lastErr = err
 		}
 		if rt == "" {
-			return nil, fmt.Errorf("transport: no container runtime found (tried podman, then docker, in PATH): %v", lastErr)
+			return nil, fmt.Errorf("transport: no container runtime found (tried podman, then docker, in PATH and default install locations): %v", lastErr)
 		}
-	} else if path, err := exec.LookPath(rt); err != nil {
+	} else if path, err := lookRuntime(rt); err != nil {
 		return nil, fmt.Errorf("transport: container runtime %q not found (explicit runtime; tried it as a name in PATH and as a path): %v", rt, err)
 	} else {
 		rt = path
+	}
+
+	if p.pushShim {
+		if err := p.push(ctx, rt); err != nil {
+			return nil, err
+		}
 	}
 
 	pctx, cancel := context.WithTimeout(ctx, preflightTimeout)

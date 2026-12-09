@@ -71,3 +71,40 @@ func ExampleClient_Create() {
 	}
 	// Output: hello
 }
+
+// ExampleClient_Wait shows how to wait for a pty screen to settle after sending
+// input. It is compile-only: it needs a running daemon with a pty session.
+func ExampleClient_Wait() {
+	ctx := context.Background()
+	c, err := wire.Dial(ctx, wire.DefaultSocketPath())
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer c.Close()
+
+	if err := c.Input(ctx, "my-session", []byte("make test\r")); err != nil {
+		log.Fatal(err)
+	}
+	// Return as soon as the screen shows "ok" or has been still for 500 ms,
+	// but give up after 30 s. The daemon evaluates this on screen changes.
+	res, err := c.Wait(ctx, wire.WaitParams{
+		Session:   "my-session",
+		Text:      "ok",
+		StableMS:  500,
+		TimeoutMS: 30000,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	switch {
+	case res.Matched:
+		fmt.Println("condition:", res.Condition) // "text" or "stable"
+	case res.TimedOut:
+		fmt.Println("timed out")
+	default:
+		fmt.Println("session ended")
+	}
+	if res.Snapshot != nil {
+		fmt.Println(res.Snapshot.Lines) // the screen at return time
+	}
+}

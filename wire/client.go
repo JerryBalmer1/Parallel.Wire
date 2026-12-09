@@ -253,6 +253,10 @@ func (c *Client) CloseStdin(ctx context.Context, id string) error {
 
 // subscribe issues a subscribe call and registers r before any later message is processed.
 func (c *Client) subscribe(ctx context.Context, method string, params any, mk func(id uint64) router) (uint64, error) {
+	return c.subscribeRes(ctx, method, params, func(sr SubResult) router { return mk(sr.Subscription) })
+}
+
+func (c *Client) subscribeRes(ctx context.Context, method string, params any, mk func(SubResult) router) (uint64, error) {
 	var sid uint64
 	_, err := c.call(ctx, method, params, func(res json.RawMessage) {
 		var sr SubResult
@@ -260,7 +264,7 @@ func (c *Client) subscribe(ctx context.Context, method string, params any, mk fu
 			return
 		}
 		sid = sr.Subscription
-		r := mk(sid)
+		r := mk(sr)
 		c.mu.Lock()
 		if c.err != nil {
 			c.mu.Unlock()
@@ -312,6 +316,10 @@ type StreamSubscription struct {
 	mu   sync.Mutex
 	shut bool
 	pend uint64
+
+	// Snapshot is the screen snapshot the subscription starts after; set only
+	// when subscribed with StreamOptions{Snapshot: true}.
+	Snapshot *Snapshot
 }
 
 func (s *StreamSubscription) notify(method string, params json.RawMessage) {
@@ -360,12 +368,20 @@ func (s *StreamSubscription) finish() {
 // Close unsubscribes and closes C. Idempotent.
 func (s *StreamSubscription) Close() { s.c.unsubscribe(s.id); s.finish() }
 
-// SubscribeStream subscribes to pty|stdout|stderr output of a session.
-func (c *Client) SubscribeStream(ctx context.Context, sess, stream string) (*StreamSubscription, error) {
+// SubscribeStream subscribes to pty|stdout|stderr output of a session. With
+// StreamOptions{Snapshot: true} (pty only) the daemon also returns the current
+// screen in the subscription's Snapshot field, and the live stream continues
+// from exactly that point.
+func (c *Client) SubscribeStream(ctx context.Context, sess, stream string, opts ...StreamOptions) (*StreamSubscription, error) {
 	s := &StreamSubscription{c: c, ch: make(chan StreamItem, subBuffer)}
 	s.C = s.ch
-	_, err := c.subscribe(ctx, MethodStreamSubscribe, StreamSubParams{Session: sess, Stream: stream}, func(id uint64) router {
-		s.id = id
+	var o StreamOptions
+	if len(opts) > 0 {
+		o = opts[0]
+	}
+	_, err := c.subscribeRes(ctx, MethodStreamSubscribe, StreamSubParams{Session: sess, Stream: stream, Snapshot: o.Snapshot}, func(sr SubResult) router {
+		s.id = sr.Subscription
+		s.Snapshot = sr.Snapshot
 		return s
 	})
 	if err != nil {
@@ -456,4 +472,14 @@ func (c *Client) Get(ctx context.Context, id string) (Info, error) {
 // start flowing. Subscribe to the streams first to receive all output.
 func (c *Client) Start(ctx context.Context, id string) error {
 	return c.Call(ctx, MethodStart, SessionParams{Session: id}, nil)
+}
+
+// Wait blocks until one of the conditions in p holds, the session ends, or
+// p.TimeoutMS elapses (see WaitParams). The condition is evaluated by the
+// daemon on screen changes, not by polling. ctx should outlive TimeoutMS
+// (DefaultWaitTimeout if 0).
+func (c *Client) Wait(ctx context.Context, p WaitParams) (WaitResult, error) {
+	var r WaitResult
+	err := c.Call(ctx, MethodWait, p, &r)
+	return r, err
 }

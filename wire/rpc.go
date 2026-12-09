@@ -36,6 +36,7 @@ const (
 	MethodSnapshot        = "session.snapshot"
 	MethodCloseStdin      = "session.close_stdin"
 	MethodStart           = "session.start"
+	MethodWait            = "session.wait"
 	MethodStreamSubscribe = "stream.subscribe"
 	MethodEventsSubscribe = "events.subscribe"
 	MethodUnsubscribe     = "unsubscribe"
@@ -61,17 +62,19 @@ const (
 	CodeNotRunning     = -32002 // ErrNotRunning
 	CodeLimit          = -32003 // ErrLimit
 	CodeClosed         = -32004 // ErrClosed (daemon shutting down)
+	CodeNotRecorded    = -32005 // ErrNotRecorded
 )
 
 // RPCError is a JSON-RPC error object. errors.Is maps the codes back to the
 // package's sentinel errors (ErrNotFound, ErrInvalid, ErrNotRunning,
-// ErrLimit, ErrClosed).
+// ErrLimit, ErrClosed, ErrNotRecorded).
 type RPCError struct {
 	Code    int             `json:"code"`
 	Message string          `json:"message"`
 	Data    json.RawMessage `json:"data,omitempty"`
 }
 
+// Error implements the error interface: "rpc error <code>: <message>".
 func (e *RPCError) Error() string { return fmt.Sprintf("rpc error %d: %s", e.Code, e.Message) }
 
 // Is implements the errors.Is mapping from RPC codes to sentinel errors.
@@ -87,6 +90,8 @@ func (e *RPCError) Is(target error) bool {
 		return e.Code == CodeLimit
 	case ErrClosed:
 		return e.Code == CodeClosed
+	case ErrNotRecorded:
+		return e.Code == CodeNotRecorded
 	}
 	return false
 }
@@ -104,11 +109,13 @@ func CodeFor(err error) int {
 		return CodeLimit
 	case errors.Is(err, ErrClosed):
 		return CodeClosed
+	case errors.Is(err, ErrNotRecorded):
+		return CodeNotRecorded
 	}
 	return CodeServer
 }
 
-// Request, Response and Notification are the JSON-RPC 2.0 envelopes.
+// Request is the JSON-RPC 2.0 request envelope.
 type Request struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id,omitempty"`
@@ -116,6 +123,7 @@ type Request struct {
 	Params  json.RawMessage `json:"params,omitempty"`
 }
 
+// Response is the JSON-RPC 2.0 response envelope: Result or Error is set.
 type Response struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id"`
@@ -123,6 +131,8 @@ type Response struct {
 	Error   *RPCError       `json:"error,omitempty"`
 }
 
+// Notification is a JSON-RPC 2.0 notification (no ID) pushed by the daemon,
+// for example stream.data and events.event.
 type Notification struct {
 	JSONRPC string `json:"jsonrpc"`
 	Method  string `json:"method"`
@@ -131,38 +141,51 @@ type Notification struct {
 
 // Params and results of the individual methods / notifications.
 type (
+	// SessionParams is the params of the methods that address one session by id.
 	SessionParams struct {
 		Session string `json:"session"`
 	}
+	// KillParams is the params of session.kill; Sig optionally names the signal.
 	KillParams struct {
 		Session string `json:"session"`
 		Sig     string `json:"sig,omitempty"`
 	}
+	// InputParams is the params of session.input; Data is sent to the session's stdin or pty.
 	InputParams struct {
 		Session string `json:"session"`
 		Data    []byte `json:"data"` // base64 on the wire
 	}
+	// ResizeParams is the params of session.resize (pty sessions).
 	ResizeParams struct {
 		Session string `json:"session"`
 		Cols    int    `json:"cols"`
 		Rows    int    `json:"rows"`
 	}
+	// StreamSubParams is the params of stream.subscribe.
 	StreamSubParams struct {
 		Session string `json:"session"`
 		Stream  string `json:"stream"`
+		// Snapshot (pty only): return the current screen snapshot in the result
+		// and start the live stream right after it (no gap, no duplicate).
+		Snapshot bool `json:"snapshot,omitempty"`
 	}
+	// EventsSubParams is the params of events.subscribe; FromSeq 0 means live events only.
 	EventsSubParams struct {
 		Session string `json:"session"`
 		FromSeq uint64 `json:"from_seq,omitempty"`
 		Stream  string `json:"stream,omitempty"`
 		Type    string `json:"type,omitempty"`
 	}
+	// UnsubParams is the params of unsubscribe.
 	UnsubParams struct {
 		Subscription uint64 `json:"subscription"`
 	}
+	// SubResult is the result of stream.subscribe and events.subscribe.
 	SubResult struct {
-		Subscription uint64 `json:"subscription"`
+		Subscription uint64    `json:"subscription"`
+		Snapshot     *Snapshot `json:"snapshot,omitempty"` // only for stream.subscribe with snapshot:true
 	}
+	// StreamDataParams is the params of the stream.data notification (a chunk of stream bytes).
 	StreamDataParams struct {
 		Subscription uint64 `json:"subscription"`
 		Session      string `json:"session"`
@@ -170,15 +193,18 @@ type (
 		Data         []byte `json:"data"`
 		Dropped      uint64 `json:"dropped,omitempty"`
 	}
+	// StreamEndParams is the params of the stream.end notification.
 	StreamEndParams struct {
 		Subscription uint64 `json:"subscription"`
 		Session      string `json:"session"`
 		Stream       string `json:"stream"`
 	}
+	// EventParams is the params of the events.event notification (one event envelope).
 	EventParams struct {
 		Subscription uint64   `json:"subscription"`
 		Event        Envelope `json:"event"`
 	}
+	// EventsEndParams is the params of the events.end notification.
 	EventsEndParams struct {
 		Subscription uint64 `json:"subscription"`
 		Session      string `json:"session"`

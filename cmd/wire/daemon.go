@@ -30,6 +30,15 @@ func defaultStateDir() string {
 	return filepath.Join(d, "wire", "state")
 }
 
+// warnIfDirNotCreated logs a warning when the socket's parent directory
+// pre-existed (created is false), since its access control was left as found.
+func warnIfDirNotCreated(logger *slog.Logger, socket string, created bool) {
+	if !created {
+		logger.Warn("socket directory was not created by the daemon; its access control was left as found",
+			"dir", filepath.Dir(socket))
+	}
+}
+
 func runDaemon(args []string) int {
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	stateDir := fs.String("state-dir", "", "state directory (default $XDG_STATE_HOME/wire, else <user cache dir>/wire/state)")
@@ -38,6 +47,8 @@ func runDaemon(args []string) int {
 	container := fs.String("container", "", "container transport: container name")
 	wirePath := fs.String("wire-path", "/wire", "container transport: path of the wire binary inside the container")
 	rtName := fs.String("runtime", "", "container transport: podman|docker or a path (default: detect podman, then docker)")
+	pushShim := fs.Bool("push-shim", false, "container transport: copy the matching linux wire binary into the container at --wire-path before starting the shim (no bind mount needed)")
+	shimDir := fs.String("shim-dir", "", "container transport with --push-shim: directory holding the linux binaries (default: next to this executable)")
 	recOut := fs.Bool("record-output", true, "record session output (pty.cast / stdout.log, stderr.log) unless a session says otherwise")
 	recIn := fs.Bool("record-input", false, "record session input (pty.cast input records / stdin.log) unless a session says otherwise")
 	recEv := fs.Bool("record-events", true, "record session events (events.ndjson) unless a session says otherwise")
@@ -72,7 +83,8 @@ func runDaemon(args []string) int {
 			fmt.Fprintf(os.Stderr, "wire daemon: --transport %s requires --container\n", *tname)
 			return 2
 		}
-		tr = transport.NewContainer(*container, *wirePath, rt)
+		tr = transport.NewContainerConfig(transport.ContainerConfig{
+			Container: *container, WirePath: *wirePath, Runtime: rt, PushShim: *pushShim, ShimDir: *shimDir})
 	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -92,10 +104,7 @@ func runDaemon(args []string) int {
 	defer stop()
 
 	fmt.Printf("wire daemon: socket %s\n", *socket)
-	if !created {
-		logger.Warn("socket directory was not created by the daemon; its access control was left as found",
-			"dir", filepath.Dir(*socket))
-	}
+	warnIfDirNotCreated(logger, *socket, created)
 	logger.Info("daemon started", "socket", *socket, "state_dir", *stateDir, "transport", kind)
 	srv := api.NewServer(mgr, logger)
 	serr := srv.Serve(ctx, ln)

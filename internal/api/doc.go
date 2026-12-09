@@ -42,7 +42,8 @@
 // Listen creates it; a pre-existing directory is never touched, since replacing
 // its ACL would rewrite every child's; by default under the user's profile, see
 // wire.DefaultSocketPath): a protected DACL (no inheritance from the parent)
-// with a single ACE granting full control to the current user's SID. Listen
+// with ACEs granting full control only to the current user's SID, inherited
+// by files and subdirectories created inside. Listen
 // fails if the ACL cannot be applied. Put the socket in a directory only you
 // can reach, or let Listen create it.
 // A stale socket file (AF_UNIX files persist after the listener closes) is
