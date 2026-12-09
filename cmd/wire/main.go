@@ -12,6 +12,8 @@ const usage = `usage: wire <command> [flags]
 
 commands:
   daemon   run the wire daemon (owns sessions, serves the JSON-RPC socket)
+  run      run a command in a new session; relay its output, exit with its exit code
+  events   print a session's events as NDJSON
   attach   attach a terminal to a pty session (or --new / --list)
   emit     write events from stdin to $WIRE_EVENT_FD
   shim     run the remote shim (internal; speaks the wire protocol on stdio, linux only)
@@ -35,6 +37,10 @@ func run(args []string) int {
 		return runShim(rest)
 	case "daemon":
 		return runDaemon(rest)
+	case "run":
+		return runRun(rest)
+	case "events":
+		return runEvents(rest)
 	case "attach":
 		return runAttach(rest)
 	case "emit":

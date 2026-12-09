@@ -11,9 +11,8 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/jerrybalmer1/parallel.wire/internal/api"
 	"github.com/jerrybalmer1/parallel.wire/internal/attach"
-	"github.com/jerrybalmer1/parallel.wire/internal/session"
+	"github.com/jerrybalmer1/parallel.wire/wire"
 )
 
 // parseDetachKey parses "ctrl-X" (X a letter or one of @ [ \ ] ^ _).
@@ -64,11 +63,11 @@ func runAttach(args []string) int {
 		return 2
 	}
 	if *socket == "" {
-		*socket = api.DefaultSocketPath()
+		*socket = wire.DefaultSocketPath()
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	c, err := api.Dial(ctx, *socket)
+	c, err := wire.Dial(ctx, *socket)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "wire attach: cannot reach daemon at %s: %v\n", *socket, err)
 		return 1
@@ -76,7 +75,7 @@ func runAttach(args []string) int {
 	defer c.Close()
 
 	if *list {
-		infos, err := c.List(ctx)
+		infos, err := c.List(ctx, wire.ListOptions{All: true})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "wire attach:", err)
 			return 1
@@ -111,7 +110,7 @@ func runAttach(args []string) int {
 		if t := os.Getenv("TERM"); t != "" {
 			env = append(env, "TERM="+t)
 		}
-		info, err := c.Create(ctx, session.CreateParams{Kind: "pty", Argv: rest, Env: env, Cols: cw, Rows: rw})
+		info, err := c.Create(ctx, wire.CreateParams{Kind: "pty", Argv: rest, Env: env, Cols: cw, Rows: rw})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "wire attach:", err)
 			return 1
@@ -130,7 +129,7 @@ func runAttach(args []string) int {
 	defer cancel()
 	if infos, err := c.List(lctx); err == nil {
 		for _, in := range infos {
-			if in.ID == id && in.State == session.StateRunning {
+			if in.ID == id && in.State == wire.StateRunning {
 				fmt.Printf("[detached] session %s is still running; re-attach with: wire attach %s\n", id, id)
 			}
 		}
@@ -138,7 +137,7 @@ func runAttach(args []string) int {
 	return 0
 }
 
-func printTable(infos []session.Info) {
+func printTable(infos []wire.Info) {
 	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "ID\tKIND\tSTATE\tTRANSPORT\tSTARTED\tCOMMAND")
 	for _, in := range infos {

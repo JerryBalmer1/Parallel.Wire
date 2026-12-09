@@ -3,9 +3,11 @@ package transport
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 )
@@ -37,12 +39,16 @@ type procConn struct {
 	stdin   *os.File // write end to child
 	stdout  *os.File // read end from child
 	done    chan struct{}
+	errDone chan struct{} // closed when the stderr forwarder has drained
+	tail    *tailBuf
+	sawData bool // any byte ever read from stdout (Read is single-reader)
 	closeMu sync.Mutex
 	closed  bool
 }
 
 // startProc is the shared process/pipe plumbing for the local and podman
-// transports. The child's stderr is passed through to os.Stderr.
+// transports. The child's stderr is forwarded to os.Stderr and its tail is
+// kept for diagnosing a child that dies before speaking.
 func startProc(ctx context.Context, name string, args ...string) (io.ReadWriteCloser, error) {
 	inR, inW, err := os.Pipe()
 	if err != nil {
@@ -54,18 +60,35 @@ func startProc(ctx context.Context, name string, args ...string) (io.ReadWriteCl
 		inW.Close()
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = inR, outW, os.Stderr
-	if err := cmd.Start(); err != nil {
+	errR, errW, err := os.Pipe()
+	if err != nil {
 		inR.Close()
 		inW.Close()
 		outR.Close()
 		outW.Close()
 		return nil, err
 	}
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = inR, outW, errW
+	if err := cmd.Start(); err != nil {
+		inR.Close()
+		inW.Close()
+		outR.Close()
+		outW.Close()
+		errR.Close()
+		errW.Close()
+		return nil, err
+	}
 	inR.Close()
 	outW.Close()
-	p := &procConn{cmd: cmd, stdin: inW, stdout: outR, done: make(chan struct{})}
+	errW.Close()
+	p := &procConn{cmd: cmd, stdin: inW, stdout: outR, done: make(chan struct{}),
+		errDone: make(chan struct{}), tail: &tailBuf{max: stderrTailMax}}
+	go func() {
+		defer close(p.errDone)
+		defer errR.Close()
+		_, _ = io.Copy(io.MultiWriter(os.Stderr, p.tail), errR)
+	}()
 	go func() {
 		_ = cmd.Wait() // all stdio are *os.File: no copy goroutines, never blocks on pipes
 		close(p.done)
@@ -73,7 +96,29 @@ func startProc(ctx context.Context, name string, args ...string) (io.ReadWriteCl
 	return p, nil
 }
 
-func (p *procConn) Read(b []byte) (int, error)  { return p.stdout.Read(b) }
+// Read reads from the child. If the pipe dies before the child ever wrote a
+// byte (the shim never spoke), the error carries the child's stderr tail.
+func (p *procConn) Read(b []byte) (int, error) {
+	n, err := p.stdout.Read(b)
+	if n > 0 {
+		p.sawData = true
+	}
+	if err != nil && !p.sawData {
+		select {
+		case <-p.done:
+		case <-time.After(2 * time.Second):
+		}
+		select {
+		case <-p.errDone:
+		case <-time.After(500 * time.Millisecond):
+		}
+		if t := p.tail.String(); t != "" {
+			err = fmt.Errorf("%w (child exited before speaking; stderr: %s)", err, t)
+		}
+	}
+	return n, err
+}
+
 func (p *procConn) Write(b []byte) (int, error) { return p.stdin.Write(b) }
 
 // Close closes the child's stdin, kills it if it has not exited after a short
@@ -98,3 +143,38 @@ func (p *procConn) Close() error {
 }
 
 var errNotImplemented = errors.New("transport: not implemented")
+
+// stderrTailMax bounds the captured child stderr (and error text derived from it).
+const stderrTailMax = 2048
+
+// tailBuf keeps the last max bytes written to it.
+type tailBuf struct {
+	mu  sync.Mutex
+	max int
+	b   []byte
+}
+
+func (t *tailBuf) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.b = append(t.b, p...)
+	if len(t.b) > t.max {
+		t.b = append(t.b[:0], t.b[len(t.b)-t.max:]...)
+	}
+	return len(p), nil
+}
+
+func (t *tailBuf) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return strings.TrimSpace(string(t.b))
+}
+
+// capTail trims s and keeps at most its last stderrTailMax bytes.
+func capTail(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > stderrTailMax {
+		s = "..." + s[len(s)-stderrTailMax:]
+	}
+	return s
+}

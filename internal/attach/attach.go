@@ -13,7 +13,7 @@ import (
 
 	"golang.org/x/term"
 
-	"github.com/jerrybalmer1/parallel.wire/internal/api"
+	"github.com/jerrybalmer1/parallel.wire/wire"
 )
 
 // DefaultDetachKey is Ctrl-].
@@ -44,12 +44,26 @@ type OSTerminal struct{ F *os.File }
 
 func (t OSTerminal) fd() int          { return int(t.F.Fd()) }
 func (t OSTerminal) IsTerminal() bool { return term.IsTerminal(t.fd()) }
+
+// MakeRaw puts the terminal in raw mode. On Windows it additionally enables
+// VT input (on F) and VT output processing (on os.Stdout) so escape sequences
+// work in both directions; the returned restore func undoes everything and is
+// idempotent.
 func (t OSTerminal) MakeRaw() (func() error, error) {
 	st, err := term.MakeRaw(t.fd())
 	if err != nil {
 		return nil, err
 	}
-	return func() error { return term.Restore(t.fd(), st) }, nil
+	restoreVT := enableVT(t.F, os.Stdout)
+	var once sync.Once
+	var rerr error
+	return func() error {
+		once.Do(func() {
+			restoreVT()
+			rerr = term.Restore(t.fd(), st)
+		})
+		return rerr
+	}, nil
 }
 func (t OSTerminal) Size() (int, int, error) { return term.GetSize(t.fd()) }
 
@@ -60,7 +74,7 @@ func (t OSTerminal) Size() (int, int, error) { return term.GetSize(t.fd()) }
 //
 // Note: a blocked read on stdin cannot be interrupted portably, so the stdin
 // goroutine may outlive Run until the next keypress/EOF.
-func Run(ctx context.Context, c *api.Client, sessionID string, opts Options) error {
+func Run(ctx context.Context, c *wire.Client, sessionID string, opts Options) error {
 	if opts.Stdin == nil {
 		opts.Stdin = os.Stdin
 	}
@@ -167,7 +181,7 @@ func Run(ctx context.Context, c *api.Client, sessionID string, opts Options) err
 			if !ok {
 				select {
 				case <-c.Done():
-					return api.ErrClosed
+					return wire.ErrConnClosed
 				default:
 				}
 				restore()

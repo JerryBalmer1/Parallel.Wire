@@ -54,9 +54,15 @@ or `pty`; pty requires cols/rows in 1..10000, exec forbids them. Ids match
    child-side EOF. The events stream carries the child's fd 3 bytes verbatim;
    the shim does not parse them. exec stdin: bytes from the stdin stream are
    written to the child; stream EOF or `close_stdin` closes the child's stdin.
-5. After the child exits and all output streams are drained and closed (drain
-   bounded to 2 s after exit, for background processes holding pipes), the shim
-   sends `exited{id,code,signal}` (`code` -1 and `signal` set if killed by one).
+5. After the child exits and every output stream has been fully drained and
+   closed (FIN), the shim sends `exited{id,code,signal}` (`code` -1 and `signal`
+   set if killed by one). Output is never cut: every byte the child wrote is
+   delivered, however slowly the daemon reads. The only bound is an idle
+   timeout: once the child has exited, an output pipe (stdout, stderr, events,
+   pty master) still held open by a descendant is abandoned (its stream FIN'd)
+   only after 2 s with nothing readable from it; the timer restarts after every
+   successful read and never runs while the shim is blocked writing to the
+   daemon (backpressure).
    The daemon waits for `exited`, then for stream EOFs (bounded), then finishes.
 6. `resize` applies to pty sessions; `signal` goes to the child's process group.
 7. When control closes or yamux dies, the shim kills all children and exits.
@@ -78,3 +84,39 @@ Child writes newline-delimited JSON to fd 3: `{"type","stream","data"}`, max
 session, starts at 1, is gapless, and is shared by child and daemon events (the
 daemon's `session.started` is seq 1). Child-claimed seq/ts/session/origin are
 ignored. Invalid or oversize lines become a daemon `wire.invalid_event`.
+
+## Kill, exit and persistence semantics
+
+* `session.kill` with a signal other than KILL only delivers it: the daemon
+  emits `session.signaled{sig}` and the state stays `running`, with no timer.
+  KILL (or an empty sig) also emits `session.signaled{sig:"KILL"}` and starts
+  KillGrace.
+* If the shim reports `exited` at any time, including after a signal or KILL,
+  the session ends as `exited` with its code/signal and `session.exited` is
+  always emitted.
+* State `killed` plus `session.killed{reason}` appears only when the DAEMON ends
+  the session itself: `kill_timeout` (KILL sent, no `exited` within KillGrace),
+  `connection_lost`, `protocol_violation`, `daemon_restart` (daemon shutdown, or
+  startup recovery of a session left running) and `spawn_failed`.
+* After `exited`, bytes the shim already sent are always read and recorded. A
+  stream that stays open is abandoned only after ExitDrain (default 5 s) with
+  no bytes arriving; the timer resets on every read.
+* Each session has `meta.json` (the Info), written atomically at create and at
+  end. Finished sessions leave memory after MaxFinished (256) or FinishedTTL
+  (10 min), whichever comes first. `Get`, event replay and `Snapshot` (rebuilt
+  by replaying `pty.cast`, including resize records) then read from disk;
+  operations needing a live session return not_running.
+* `session.list` takes optional `{all, limit}`: default is in-memory sessions,
+  `all` also lists on-disk ones; newest first.
+* On daemon start, any on-disk session whose meta says `running` gets
+  `session.killed{reason:"daemon_restart"}` appended with the next seq.
+
+## Client API additions (JSON-RPC)
+
+* `session.get{session}` returns the `Info` (-32001 if unknown).
+* `session.create` accepts `paused:true`: the session and its child start, but the
+  byte streams are not opened until `session.start{session}`, so a client can
+  subscribe first and lose no output (stream subscriptions are live-only). An
+  unstarted paused session is ended by the daemon after 8 s (`kill_timeout`).
+* Error codes: -32001 not found, -32602 invalid, -32002 not running, -32003
+  limit reached, -32004 manager closed, -32000 other.

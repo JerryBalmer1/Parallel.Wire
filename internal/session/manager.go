@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,7 +31,9 @@ type Options struct {
 	MaxSessions   int           // running sessions; default 256
 	SubBuffer     int           // per-subscriber buffer in items; default 256
 	KillGrace     time.Duration // default 5s
-	ExitDrain     time.Duration // default 5s
+	ExitDrain     time.Duration // default 5s; IDLE timeout for streams still open after the shim reported exited
+	MaxFinished   int           // finished sessions kept in memory; 0 = default 256, <0 = unlimited
+	FinishedTTL   time.Duration // finished sessions kept in memory; 0 = default 10m, <0 = unlimited
 }
 
 // Manager implements Service on top of one lazily started shim connection.
@@ -57,8 +58,11 @@ type Manager struct {
 	sessions map[string]*sess
 	active   atomic.Int64
 
-	daemonLog *record.EventLog
-	daemonSeq atomic.Uint64
+	fin        []finishedRec // finished sessions still in memory, oldest first (guarded by mu)
+	sweepTimer *time.Timer
+	sweepOff   bool
+	daemonLog  *record.EventLog
+	daemonSeq  atomic.Uint64
 }
 
 var _ Service = (*Manager)(nil)
@@ -86,6 +90,12 @@ func NewManager(o Options) (*Manager, error) {
 	if o.ExitDrain <= 0 {
 		o.ExitDrain = 5 * time.Second
 	}
+	if o.MaxFinished == 0 {
+		o.MaxFinished = defaultMaxFinished
+	}
+	if o.FinishedTTL == 0 {
+		o.FinishedTTL = defaultFinishedTTL
+	}
 	if err := mkdirPrivate(filepath.Join(o.StateDir, "sessions")); err != nil {
 		return nil, err
 	}
@@ -93,9 +103,11 @@ func NewManager(o Options) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	return &Manager{o: o, log: o.Logger, ctx: ctx, cancel: cancel, helloTimeout: 10 * time.Second,
-		spawnTimeout: 10 * time.Second, sessions: map[string]*sess{}, daemonLog: dl}, nil
+	m := &Manager{o: o, log: o.Logger, helloTimeout: 10 * time.Second,
+		spawnTimeout: 10 * time.Second, sessions: map[string]*sess{}, daemonLog: dl}
+	m.recoverSessions()
+	m.ctx, m.cancel = context.WithCancel(context.Background())
+	return m, nil
 }
 
 func mkdirPrivate(p string) error { return os.MkdirAll(p, 0o700) }
@@ -266,6 +278,7 @@ func (m *Manager) Create(ctx context.Context, p CreateParams) (Info, error) {
 		return Info{}, err
 	}
 	m.active.Add(1)
+	s.writeMeta()
 	if err := c.register(s); err != nil {
 		s.fail("register: " + err.Error())
 		return Info{}, err
@@ -300,7 +313,20 @@ func (m *Manager) Create(ctx context.Context, p CreateParams) (Info, error) {
 		s.fail("aborted during spawn")
 		return Info{}, errors.New("session: shim connection failed during spawn")
 	}
-	s.emitDaemon(EvSessionStarted, map[string]any{"kind": s.kind, "argv": s.argv, "cols": s.cols, "rows": s.rows})
+	s.emitStarted()
+	if p.Paused {
+		s.mu.Lock()
+		s.paused = true
+		s.pauseTimer = time.AfterFunc(pausedStartTimeout, func() {
+			if s.claimStart() {
+				c.send(&proto.Signal{ID: s.id, Sig: "KILL"})
+				c.noteForced(s.id)
+				s.failAs(KillTimeout, "paused session was not started")
+			}
+		})
+		s.mu.Unlock()
+		return s.info(), nil
+	}
 	if err := s.openStreams(c); err != nil {
 		c.send(&proto.Signal{ID: s.id, Sig: "KILL"})
 		c.noteForced(s.id)
@@ -328,9 +354,11 @@ func (m *Manager) register(s *sess) error {
 	return nil
 }
 
-// fail records a local kill decision for a session that never fully started.
-func (s *sess) fail(reason string) {
-	s.abort(reason)
+// fail records a local kill decision (spawn_failed) for a session that never fully started.
+func (s *sess) fail(detail string) { s.failAs(KillSpawnFailed, detail) }
+
+func (s *sess) failAs(reason, detail string) {
+	s.abort(reason, detail)
 	s.finalize()
 }
 
@@ -370,6 +398,7 @@ func (s *sess) openStreams(c *conn) error {
 // ---- Service ---------------------------------------------------------------------------
 
 func (m *Manager) get(id string) (*sess, error) {
+	m.sweep()
 	m.mu.Lock()
 	s := m.sessions[id]
 	m.mu.Unlock()
@@ -379,8 +408,11 @@ func (m *Manager) get(id string) (*sess, error) {
 	return s, nil
 }
 
-// List implements Service.
-func (m *Manager) List() []Info {
+// List implements Service. By default only sessions in memory (running plus
+// recently finished) are listed; All adds sessions that exist only on disk.
+// Newest first (Started desc, then id asc); Limit > 0 caps the result.
+func (m *Manager) List(o ListOptions) []Info {
+	m.sweep()
 	m.mu.Lock()
 	all := make([]*sess, 0, len(m.sessions))
 	for _, s := range m.sessions {
@@ -388,30 +420,45 @@ func (m *Manager) List() []Info {
 	}
 	m.mu.Unlock()
 	out := make([]Info, 0, len(all))
+	seen := make(map[string]struct{}, len(all))
 	for _, s := range all {
 		out = append(out, s.info())
+		seen[s.id] = struct{}{}
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].Started.Equal(out[j].Started) {
-			return out[i].Started.Before(out[j].Started)
+	if o.All {
+		ents, _ := os.ReadDir(filepath.Join(m.o.StateDir, "sessions"))
+		for _, e := range ents {
+			id := e.Name()
+			if !e.IsDir() || !proto.ValidID(id) {
+				continue
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			if in, err := m.diskInfo(id); err == nil {
+				out = append(out, in)
+			}
 		}
-		return out[i].ID < out[j].ID
-	})
+	}
+	sortInfos(out)
+	if o.Limit > 0 && len(out) > o.Limit {
+		out = out[:o.Limit]
+	}
 	return out
 }
 
-// Get implements Service.
+// Get implements Service (falls back to meta.json on disk).
 func (m *Manager) Get(id string) (Info, error) {
 	s, err := m.get(id)
 	if err != nil {
-		return Info{}, err
+		return m.diskInfo(id)
 	}
 	return s.info(), nil
 }
 
 // Kill implements Service.
 func (m *Manager) Kill(id, sig string) error {
-	s, err := m.get(id)
+	s, err := m.lookup(id)
 	if err != nil {
 		return err
 	}
@@ -420,7 +467,7 @@ func (m *Manager) Kill(id, sig string) error {
 
 // Input implements Service.
 func (m *Manager) Input(id string, data []byte) error {
-	s, err := m.get(id)
+	s, err := m.lookup(id)
 	if err != nil {
 		return err
 	}
@@ -429,7 +476,7 @@ func (m *Manager) Input(id string, data []byte) error {
 
 // CloseStdin implements Service.
 func (m *Manager) CloseStdin(id string) error {
-	s, err := m.get(id)
+	s, err := m.lookup(id)
 	if err != nil {
 		return err
 	}
@@ -438,46 +485,61 @@ func (m *Manager) CloseStdin(id string) error {
 
 // Resize implements Service.
 func (m *Manager) Resize(id string, cols, rows int) error {
-	s, err := m.get(id)
+	s, err := m.lookup(id)
 	if err != nil {
 		return err
 	}
 	return s.resize(cols, rows)
 }
 
-// Snapshot implements Service.
+// Snapshot implements Service. A pty session that is finished, evicted or from
+// a previous daemon run is rebuilt by replaying pty.cast.
 func (m *Manager) Snapshot(id string) (Snapshot, error) {
 	s, err := m.get(id)
+	if err == nil {
+		sn, err := s.snapshot()
+		if !errors.Is(err, errScreenGone) {
+			return sn, err
+		}
+	}
+	in, err := m.diskInfo(id)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	return s.snapshot()
+	if in.Kind != proto.KindPTY {
+		return Snapshot{}, fmt.Errorf("%w: snapshot needs a pty session", ErrInvalid)
+	}
+	return snapshotFromCast(filepath.Join(record.SessionDir(m.o.StateDir, id), record.CastFile))
 }
 
 // SubscribeStream implements Service.
 func (m *Manager) SubscribeStream(id, stream string) (*StreamSub, error) {
-	s, err := m.get(id)
+	s, err := m.lookup(id)
 	if err != nil {
 		return nil, err
 	}
 	return s.subscribeStream(stream)
 }
 
-// SubscribeEvents implements Service. A session unknown to this process but
-// present on disk (e.g. from before a daemon restart) can be replayed with
-// FromSeq >= 1.
+// SubscribeEvents implements Service. A session that is not in memory
+// (evicted, or from before a daemon restart) is served from disk: FromSeq >= 1
+// replays events.ndjson, FromSeq 0 yields an already-closed subscription, like
+// a finished in-memory session.
 func (m *Manager) SubscribeEvents(id string, f EventFilter) (*EventSub, error) {
 	s, err := m.get(id)
 	if err != nil {
-		if f.FromSeq >= 1 && proto.ValidID(id) {
-			dir := record.SessionDir(m.o.StateDir, id)
-			if _, serr := os.Stat(filepath.Join(dir, record.EventsFile)); serr == nil {
-				s = &sess{m: m, id: id, dir: dir, done: true,
-					evSubs: map[*evSub]struct{}{}, strSubs: map[string]map[*strSub]struct{}{}}
-				return s.subscribeEvents(f)
-			}
+		if !proto.ValidID(id) {
+			return nil, err
 		}
-		return nil, err
+		dir := record.SessionDir(m.o.StateDir, id)
+		_, e1 := os.Stat(filepath.Join(dir, record.EventsFile))
+		_, e2 := os.Stat(filepath.Join(dir, MetaFile))
+		if e1 != nil && e2 != nil {
+			return nil, err
+		}
+		s = &sess{m: m, id: id, dir: dir, done: true,
+			evSubs: map[*evSub]struct{}{}, strSubs: map[string]map[*strSub]struct{}{}}
+		return s.subscribeEvents(f)
 	}
 	return s.subscribeEvents(f)
 }
@@ -494,8 +556,14 @@ func (m *Manager) Close() error {
 	c := m.conn
 	m.cmu.Unlock()
 	m.cancel()
+	m.mu.Lock()
+	m.sweepOff = true
+	if m.sweepTimer != nil {
+		m.sweepTimer.Stop()
+	}
+	m.mu.Unlock()
 	if c != nil {
-		c.shutdown(false, "daemon shutting down")
+		c.shutdownAs(KillDaemonRestart, false, "daemon shutting down")
 	}
 	// Sessions of connections that were already dying finalize on their own;
 	// make sure none lingers.
@@ -510,9 +578,9 @@ func (m *Manager) Close() error {
 		started := len(s.streams) > 0
 		s.mu.Unlock()
 		if !started {
-			s.fail("daemon shutting down")
+			s.failAs(KillDaemonRestart, "daemon shutting down")
 		} else {
-			s.abort("daemon shutting down")
+			s.abort(KillDaemonRestart, "daemon shutting down")
 		}
 	}
 	for _, s := range all {
@@ -522,4 +590,44 @@ func (m *Manager) Close() error {
 	m.connMu.Unlock()
 	m.wg.Wait()
 	return m.daemonLog.Close()
+}
+
+// pausedStartTimeout bounds how long a Paused session may wait for Start. It
+// must stay below the shim's 10 s stream-bind timeout.
+const pausedStartTimeout = 8 * time.Second
+
+// claimStart atomically takes the paused flag; true if the caller now owns
+// starting (or failing) the session.
+func (s *sess) claimStart() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.paused {
+		return false
+	}
+	s.paused = false
+	if s.pauseTimer != nil {
+		s.pauseTimer.Stop()
+	}
+	return true
+}
+
+// Start releases a session created with CreateParams.Paused: it opens the
+// session's streams so output starts flowing. It is not part of Service
+// (the API server uses it through an optional interface).
+func (m *Manager) Start(id string) error {
+	s, err := m.get(id)
+	if err != nil {
+		return err
+	}
+	if !s.claimStart() {
+		return fmt.Errorf("%w: session %q is not paused", ErrInvalid, id)
+	}
+	if err := s.openStreams(s.c); err != nil {
+		s.c.send(&proto.Signal{ID: s.id, Sig: "KILL"})
+		s.c.noteForced(s.id)
+		s.fail("open streams: " + err.Error())
+		return err
+	}
+	go s.run()
+	return nil
 }

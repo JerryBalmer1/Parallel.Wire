@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jerrybalmer1/parallel.wire/internal/session"
+	"github.com/jerrybalmer1/parallel.wire/wire"
 )
 
 const (
@@ -194,18 +195,18 @@ func encode(v any) []byte {
 }
 
 func notif(method string, params any) []byte {
-	return encode(notification{JSONRPC: "2.0", Method: method, Params: params})
+	return encode(wire.Notification{JSONRPC: "2.0", Method: method, Params: params})
 }
 
-func (c *conn) reply(id json.RawMessage, result any, rerr *RPCError) {
+func (c *conn) reply(id json.RawMessage, result any, rerr *wire.RPCError) {
 	if len(id) == 0 {
 		id = json.RawMessage("null")
 	}
-	r := response{JSONRPC: "2.0", ID: id, Error: rerr}
+	r := wire.Response{JSONRPC: "2.0", ID: id, Error: rerr}
 	if rerr == nil {
 		b, err := json.Marshal(result)
 		if err != nil {
-			r.Error = &RPCError{Code: CodeServer, Message: "encode result: " + err.Error()}
+			r.Error = &wire.RPCError{Code: wire.CodeServer, Message: "encode result: " + err.Error()}
 		} else {
 			r.Result = b
 		}
@@ -258,11 +259,11 @@ func (c *conn) serve() {
 
 	br := bufio.NewReaderSize(c.nc, 64*1024)
 	for {
-		line, err := readLine(br, MaxLine)
+		line, err := readLine(br, wire.MaxLine)
 		if err != nil {
 			if errors.Is(err, errLineTooLong) {
 				c.s.log.Warn("api: oversize request line; closing connection")
-				c.reply(nil, nil, &RPCError{Code: CodeInvalidRequest, Message: "request line too long"})
+				c.reply(nil, nil, &wire.RPCError{Code: wire.CodeInvalidRequest, Message: "request line too long"})
 				// give the writer a moment to flush the error
 				c.flush()
 			}
@@ -289,16 +290,16 @@ func (c *conn) flush() {
 
 func (c *conn) handleLine(line []byte) {
 	if line[0] == '[' {
-		c.reply(nil, nil, &RPCError{Code: CodeInvalidRequest, Message: "batch requests not supported"})
+		c.reply(nil, nil, &wire.RPCError{Code: wire.CodeInvalidRequest, Message: "batch requests not supported"})
 		return
 	}
-	var req request
+	var req wire.Request
 	if err := json.Unmarshal(line, &req); err != nil {
-		c.reply(nil, nil, &RPCError{Code: CodeParse, Message: "parse error"})
+		c.reply(nil, nil, &wire.RPCError{Code: wire.CodeParse, Message: "parse error"})
 		return
 	}
 	if req.JSONRPC != "2.0" || req.Method == "" {
-		c.reply(req.ID, nil, &RPCError{Code: CodeInvalidRequest, Message: "invalid request"})
+		c.reply(req.ID, nil, &wire.RPCError{Code: wire.CodeInvalidRequest, Message: "invalid request"})
 		return
 	}
 	var result any
@@ -321,7 +322,7 @@ func (c *conn) handleLine(line []byte) {
 	}
 	if sub, ok := result.(*pendingSub); ok {
 		// Response must be queued before the pump can emit notifications.
-		c.reply(req.ID, subResult{Subscription: sub.id}, nil)
+		c.reply(req.ID, wire.SubResult{Subscription: sub.id}, nil)
 		sub.start()
 		return
 	}
@@ -344,10 +345,10 @@ func decode(p json.RawMessage, v any) error {
 
 var empty = struct{}{}
 
-func (c *conn) dispatch(req *request) (any, error) {
+func (c *conn) dispatch(req *wire.Request) (any, error) {
 	svc := c.s.svc
 	switch req.Method {
-	case "session.create":
+	case wire.MethodCreate:
 		var p session.CreateParams
 		if err := decode(req.Params, &p); err != nil {
 			return nil, err
@@ -362,14 +363,26 @@ func (c *conn) dispatch(req *request) (any, error) {
 			}
 		}()
 		return svc.Create(ctx, p)
-	case "session.list":
-		l := svc.List()
+	case wire.MethodList:
+		var lo session.ListOptions
+		if len(req.Params) > 0 && string(req.Params) != "null" {
+			if err := decode(req.Params, &lo); err != nil {
+				return nil, err
+			}
+		}
+		l := svc.List(lo)
 		if l == nil {
 			l = []session.Info{}
 		}
 		return l, nil
-	case "session.kill":
-		var p killParams
+	case wire.MethodGet:
+		var p wire.SessionParams
+		if err := decode(req.Params, &p); err != nil {
+			return nil, err
+		}
+		return svc.Get(p.Session)
+	case wire.MethodKill:
+		var p wire.KillParams
 		if err := decode(req.Params, &p); err != nil {
 			return nil, err
 		}
@@ -377,8 +390,8 @@ func (c *conn) dispatch(req *request) (any, error) {
 			return nil, err
 		}
 		return empty, nil
-	case "session.input":
-		var p inputParams
+	case wire.MethodInput:
+		var p wire.InputParams
 		if err := decode(req.Params, &p); err != nil {
 			return nil, err
 		}
@@ -386,8 +399,8 @@ func (c *conn) dispatch(req *request) (any, error) {
 			return nil, err
 		}
 		return empty, nil
-	case "session.resize":
-		var p resizeParams
+	case wire.MethodResize:
+		var p wire.ResizeParams
 		if err := decode(req.Params, &p); err != nil {
 			return nil, err
 		}
@@ -395,14 +408,27 @@ func (c *conn) dispatch(req *request) (any, error) {
 			return nil, err
 		}
 		return empty, nil
-	case "session.snapshot":
-		var p sessionParams
+	case wire.MethodSnapshot:
+		var p wire.SessionParams
 		if err := decode(req.Params, &p); err != nil {
 			return nil, err
 		}
 		return svc.Snapshot(p.Session)
-	case "session.close_stdin":
-		var p sessionParams
+	case wire.MethodStart:
+		var p wire.SessionParams
+		if err := decode(req.Params, &p); err != nil {
+			return nil, err
+		}
+		st, ok := svc.(interface{ Start(id string) error })
+		if !ok {
+			return nil, fmt.Errorf("%w: service cannot start paused sessions", session.ErrInvalid)
+		}
+		if err := st.Start(p.Session); err != nil {
+			return nil, err
+		}
+		return empty, nil
+	case wire.MethodCloseStdin:
+		var p wire.SessionParams
 		if err := decode(req.Params, &p); err != nil {
 			return nil, err
 		}
@@ -410,8 +436,8 @@ func (c *conn) dispatch(req *request) (any, error) {
 			return nil, err
 		}
 		return empty, nil
-	case "stream.subscribe":
-		var p streamSubParams
+	case wire.MethodStreamSubscribe:
+		var p wire.StreamSubParams
 		if err := decode(req.Params, &p); err != nil {
 			return nil, err
 		}
@@ -420,8 +446,8 @@ func (c *conn) dispatch(req *request) (any, error) {
 			return nil, err
 		}
 		return c.newSub(func(id uint64) { c.pumpStream(id, p.Session, p.Stream, sub) }, sub.Close), nil
-	case "events.subscribe":
-		var p eventsSubParams
+	case wire.MethodEventsSubscribe:
+		var p wire.EventsSubParams
 		if err := decode(req.Params, &p); err != nil {
 			return nil, err
 		}
@@ -430,8 +456,8 @@ func (c *conn) dispatch(req *request) (any, error) {
 			return nil, err
 		}
 		return c.newSub(func(id uint64) { c.pumpEvents(id, p.Session, sub) }, sub.Close), nil
-	case "unsubscribe":
-		var p unsubParams
+	case wire.MethodUnsubscribe:
+		var p wire.UnsubParams
 		if err := decode(req.Params, &p); err != nil {
 			return nil, err
 		}
@@ -445,7 +471,7 @@ func (c *conn) dispatch(req *request) (any, error) {
 		f()
 		return empty, nil
 	}
-	return nil, &RPCError{Code: CodeMethodNotFound, Message: "method not found: " + req.Method}
+	return nil, &wire.RPCError{Code: wire.CodeMethodNotFound, Message: "method not found: " + req.Method}
 }
 
 type pendingSub struct {
@@ -480,7 +506,7 @@ func (c *conn) pumpStream(id uint64, sid, stream string, sub *session.StreamSub)
 	for {
 		select {
 		case <-tk.C:
-			if pend > 0 && c.try(notif(NotifStreamData, streamDataParams{Subscription: id, Session: sid, Stream: stream, Dropped: pend})) {
+			if pend > 0 && c.try(notif(wire.NotifStreamData, wire.StreamDataParams{Subscription: id, Session: sid, Stream: stream, Dropped: pend})) {
 				pend = 0
 			}
 		case <-c.done:
@@ -489,20 +515,20 @@ func (c *conn) pumpStream(id uint64, sid, stream string, sub *session.StreamSub)
 		case it, ok := <-sub.C:
 			if !ok {
 				if pend > 0 {
-					c.try(notif(NotifStreamData, streamDataParams{Subscription: id, Session: sid, Stream: stream, Dropped: pend}))
+					c.try(notif(wire.NotifStreamData, wire.StreamDataParams{Subscription: id, Session: sid, Stream: stream, Dropped: pend}))
 				}
-				c.send(notif(NotifStreamEnd, streamEndParams{Subscription: id, Session: sid, Stream: stream}))
+				c.send(notif(wire.NotifStreamEnd, wire.StreamEndParams{Subscription: id, Session: sid, Stream: stream}))
 				return
 			}
 			if len(it.Data) == 0 && it.Dropped == 0 {
 				continue
 			}
 			if pend > 0 {
-				if c.try(notif(NotifStreamData, streamDataParams{Subscription: id, Session: sid, Stream: stream, Dropped: pend})) {
+				if c.try(notif(wire.NotifStreamData, wire.StreamDataParams{Subscription: id, Session: sid, Stream: stream, Dropped: pend})) {
 					pend = 0
 				}
 			}
-			if !c.try(notif(NotifStreamData, streamDataParams{Subscription: id, Session: sid, Stream: stream, Data: it.Data, Dropped: it.Dropped})) {
+			if !c.try(notif(wire.NotifStreamData, wire.StreamDataParams{Subscription: id, Session: sid, Stream: stream, Data: it.Data, Dropped: it.Dropped})) {
 				pend += it.Dropped
 				if len(it.Data) > 0 {
 					pend++
@@ -512,11 +538,6 @@ func (c *conn) pumpStream(id uint64, sid, stream string, sub *session.StreamSub)
 	}
 }
 
-func dropEnvelope(sid string, n uint64) session.Envelope {
-	d, _ := json.Marshal(map[string]uint64{"count": n})
-	return session.Envelope{TS: time.Now().UTC(), Session: sid, Origin: session.OriginDaemon, Type: session.EvDropped, Data: d}
-}
-
 func (c *conn) pumpEvents(id uint64, sid string, sub *session.EventSub) {
 	var pend uint64
 	tk := time.NewTicker(50 * time.Millisecond)
@@ -524,7 +545,7 @@ func (c *conn) pumpEvents(id uint64, sid string, sub *session.EventSub) {
 	for {
 		select {
 		case <-tk.C:
-			if pend > 0 && c.try(notif(NotifEventsEvent, eventParams{Subscription: id, Event: dropEnvelope(sid, pend)})) {
+			if pend > 0 && c.try(notif(wire.NotifEventsEvent, wire.EventParams{Subscription: id, Event: wire.DropEnvelope(sid, pend)})) {
 				pend = 0
 			}
 		case <-c.done:
@@ -533,17 +554,17 @@ func (c *conn) pumpEvents(id uint64, sid string, sub *session.EventSub) {
 		case ev, ok := <-sub.C:
 			if !ok {
 				if pend > 0 {
-					c.try(notif(NotifEventsEvent, eventParams{Subscription: id, Event: dropEnvelope(sid, pend)}))
+					c.try(notif(wire.NotifEventsEvent, wire.EventParams{Subscription: id, Event: wire.DropEnvelope(sid, pend)}))
 				}
-				c.send(notif(NotifEventsEnd, eventsEndParams{Subscription: id, Session: sid}))
+				c.send(notif(wire.NotifEventsEnd, wire.EventsEndParams{Subscription: id, Session: sid}))
 				return
 			}
 			if pend > 0 {
-				if c.try(notif(NotifEventsEvent, eventParams{Subscription: id, Event: dropEnvelope(sid, pend)})) {
+				if c.try(notif(wire.NotifEventsEvent, wire.EventParams{Subscription: id, Event: wire.DropEnvelope(sid, pend)})) {
 					pend = 0
 				}
 			}
-			if !c.try(notif(NotifEventsEvent, eventParams{Subscription: id, Event: ev})) {
+			if !c.try(notif(wire.NotifEventsEvent, wire.EventParams{Subscription: id, Event: ev})) {
 				pend++
 			}
 		}

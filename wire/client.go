@@ -1,4 +1,4 @@
-package api
+package wire
 
 import (
 	"bufio"
@@ -9,18 +9,10 @@ import (
 	"net"
 	"sync"
 	"time"
-
-	"github.com/jerrybalmer1/parallel.wire/internal/session"
 )
 
-const (
-	clientMaxLine = 16 << 20
-	subBuffer     = 1024
-	inputChunk    = 256 << 10
-)
-
-// ErrClosed is returned for calls on a closed or disconnected client.
-var ErrClosed = errors.New("api: connection closed")
+// ErrConnClosed is returned for calls on a closed or disconnected client.
+var ErrConnClosed = errors.New("wire: connection closed")
 
 type pendingCall struct {
 	ch     chan callResult
@@ -130,7 +122,7 @@ func (c *Client) readLoop() {
 		p.ch <- callResult{result: m.Result}
 	}
 	if rerr == nil || errors.Is(rerr, net.ErrClosed) {
-		rerr = ErrClosed
+		rerr = ErrConnClosed
 	}
 	c.mu.Lock()
 	c.err = rerr
@@ -141,7 +133,7 @@ func (c *Client) readLoop() {
 	c.mu.Unlock()
 	c.nc.Close()
 	for _, p := range pend {
-		p.ch <- callResult{err: fmt.Errorf("%w: %v", ErrClosed, rerr)}
+		p.ch <- callResult{err: fmt.Errorf("%w: %v", ErrConnClosed, rerr)}
 	}
 	for _, r := range subs {
 		r.finish()
@@ -158,26 +150,26 @@ func (c *Client) call(ctx context.Context, method string, params any, onResp fun
 	c.mu.Lock()
 	if c.err != nil {
 		c.mu.Unlock()
-		return nil, ErrClosed
+		return nil, ErrConnClosed
 	}
 	c.nextID++
 	id := c.nextID
 	c.pending[id] = p
 	c.mu.Unlock()
 
-	b, _ := json.Marshal(request{JSONRPC: "2.0", ID: json.RawMessage(fmt.Sprint(id)), Method: method, Params: pb})
+	b, _ := json.Marshal(Request{JSONRPC: "2.0", ID: json.RawMessage(fmt.Sprint(id)), Method: method, Params: pb})
 	b = append(b, '\n')
 	if len(b) > MaxLine {
 		c.dropPending(id)
-		return nil, fmt.Errorf("%w: request too large", session.ErrInvalid)
+		return nil, fmt.Errorf("%w: request too large", ErrInvalid)
 	}
 	c.wmu.Lock()
-	_ = c.nc.SetWriteDeadline(time.Now().Add(writeTimeout))
+	_ = c.nc.SetWriteDeadline(time.Now().Add(clientWriteTimeout))
 	_, err = c.nc.Write(b)
 	c.wmu.Unlock()
 	if err != nil {
 		c.dropPending(id)
-		return nil, fmt.Errorf("%w: %v", ErrClosed, err)
+		return nil, fmt.Errorf("%w: %v", ErrConnClosed, err)
 	}
 	select {
 	case r := <-p.ch:
@@ -206,27 +198,35 @@ func (c *Client) Call(ctx context.Context, method string, params, result any) er
 	return nil
 }
 
-func (c *Client) Create(ctx context.Context, p session.CreateParams) (session.Info, error) {
-	var info session.Info
-	err := c.Call(ctx, "session.create", p, &info)
+// Create starts a session. Output produced before a later SubscribeStream
+// call is not delivered to that subscription (streams are live-only).
+func (c *Client) Create(ctx context.Context, p CreateParams) (Info, error) {
+	var info Info
+	err := c.Call(ctx, MethodCreate, p, &info)
 	return info, err
 }
 
-func (c *Client) List(ctx context.Context) ([]session.Info, error) {
-	var l []session.Info
-	err := c.Call(ctx, "session.list", struct{}{}, &l)
+// List lists sessions; optional ListOptions{All, Limit} (at most one is used).
+func (c *Client) List(ctx context.Context, opts ...ListOptions) ([]Info, error) {
+	var l []Info
+	var p ListOptions
+	if len(opts) > 0 {
+		p = opts[0]
+	}
+	err := c.Call(ctx, MethodList, p, &l)
 	return l, err
 }
 
+// Kill sends sig (e.g. "TERM"; "" means KILL) to the session.
 func (c *Client) Kill(ctx context.Context, id, sig string) error {
-	return c.Call(ctx, "session.kill", killParams{Session: id, Sig: sig}, nil)
+	return c.Call(ctx, MethodKill, KillParams{Session: id, Sig: sig}, nil)
 }
 
 // Input sends data to the session, splitting large inputs into chunks.
 func (c *Client) Input(ctx context.Context, id string, data []byte) error {
 	for len(data) > 0 {
 		n := min(len(data), inputChunk)
-		if err := c.Call(ctx, "session.input", inputParams{Session: id, Data: data[:n]}, nil); err != nil {
+		if err := c.Call(ctx, MethodInput, InputParams{Session: id, Data: data[:n]}, nil); err != nil {
 			return err
 		}
 		data = data[n:]
@@ -234,25 +234,28 @@ func (c *Client) Input(ctx context.Context, id string, data []byte) error {
 	return nil
 }
 
+// Resize resizes a pty session.
 func (c *Client) Resize(ctx context.Context, id string, cols, rows int) error {
-	return c.Call(ctx, "session.resize", resizeParams{Session: id, Cols: cols, Rows: rows}, nil)
+	return c.Call(ctx, MethodResize, ResizeParams{Session: id, Cols: cols, Rows: rows}, nil)
 }
 
-func (c *Client) Snapshot(ctx context.Context, id string) (session.Snapshot, error) {
-	var s session.Snapshot
-	err := c.Call(ctx, "session.snapshot", sessionParams{Session: id}, &s)
+// Snapshot returns the text rendering of a pty session's screen.
+func (c *Client) Snapshot(ctx context.Context, id string) (Snapshot, error) {
+	var s Snapshot
+	err := c.Call(ctx, MethodSnapshot, SessionParams{Session: id}, &s)
 	return s, err
 }
 
+// CloseStdin closes the stdin of an exec session.
 func (c *Client) CloseStdin(ctx context.Context, id string) error {
-	return c.Call(ctx, "session.close_stdin", sessionParams{Session: id}, nil)
+	return c.Call(ctx, MethodCloseStdin, SessionParams{Session: id}, nil)
 }
 
 // subscribe issues a subscribe call and registers r before any later message is processed.
 func (c *Client) subscribe(ctx context.Context, method string, params any, mk func(id uint64) router) (uint64, error) {
 	var sid uint64
 	_, err := c.call(ctx, method, params, func(res json.RawMessage) {
-		var sr subResult
+		var sr SubResult
 		if json.Unmarshal(res, &sr) != nil {
 			return
 		}
@@ -271,7 +274,7 @@ func (c *Client) subscribe(ctx context.Context, method string, params any, mk fu
 		return 0, err
 	}
 	if sid == 0 {
-		return 0, errors.New("api: bad subscribe response")
+		return 0, errors.New("wire: bad subscribe response")
 	}
 	return sid, nil
 }
@@ -292,7 +295,7 @@ func (c *Client) unsubscribe(id uint64) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_ = c.Call(ctx, "unsubscribe", unsubParams{Subscription: id}, nil)
+	_ = c.Call(ctx, MethodUnsubscribe, UnsubParams{Subscription: id}, nil)
 	r.finish()
 }
 
@@ -301,11 +304,11 @@ func (c *Client) unsubscribe(id uint64) {
 // StreamSubscription delivers decoded stream output on C. C is closed when
 // the stream ends, the subscription is closed, or the connection dies.
 type StreamSubscription struct {
-	C <-chan session.StreamItem
+	C <-chan StreamItem
 
 	c    *Client
 	id   uint64
-	ch   chan session.StreamItem
+	ch   chan StreamItem
 	mu   sync.Mutex
 	shut bool
 	pend uint64
@@ -314,7 +317,7 @@ type StreamSubscription struct {
 func (s *StreamSubscription) notify(method string, params json.RawMessage) {
 	switch method {
 	case NotifStreamData:
-		var p streamDataParams
+		var p StreamDataParams
 		if json.Unmarshal(params, &p) != nil {
 			return
 		}
@@ -323,10 +326,10 @@ func (s *StreamSubscription) notify(method string, params json.RawMessage) {
 		if s.shut {
 			return
 		}
-		it := session.StreamItem{Data: p.Data, Dropped: p.Dropped}
+		it := StreamItem{Data: p.Data, Dropped: p.Dropped}
 		if s.pend > 0 {
 			select {
-			case s.ch <- session.StreamItem{Dropped: s.pend}:
+			case s.ch <- StreamItem{Dropped: s.pend}:
 				s.pend = 0
 			default:
 			}
@@ -359,16 +362,15 @@ func (s *StreamSubscription) Close() { s.c.unsubscribe(s.id); s.finish() }
 
 // SubscribeStream subscribes to pty|stdout|stderr output of a session.
 func (c *Client) SubscribeStream(ctx context.Context, sess, stream string) (*StreamSubscription, error) {
-	s := &StreamSubscription{c: c, ch: make(chan session.StreamItem, subBuffer)}
+	s := &StreamSubscription{c: c, ch: make(chan StreamItem, subBuffer)}
 	s.C = s.ch
-	id, err := c.subscribe(ctx, "stream.subscribe", streamSubParams{Session: sess, Stream: stream}, func(id uint64) router {
+	_, err := c.subscribe(ctx, MethodStreamSubscribe, StreamSubParams{Session: sess, Stream: stream}, func(id uint64) router {
 		s.id = id
 		return s
 	})
 	if err != nil {
 		return nil, err
 	}
-	s.id = id
 	return s, nil
 }
 
@@ -376,12 +378,12 @@ func (c *Client) SubscribeStream(ctx context.Context, sess, stream string) (*Str
 
 // EventSubscription delivers events on C; it is closed on events.end, Close, or disconnect.
 type EventSubscription struct {
-	C <-chan session.Envelope
+	C <-chan Envelope
 
 	c       *Client
 	id      uint64
 	session string
-	ch      chan session.Envelope
+	ch      chan Envelope
 	mu      sync.Mutex
 	shut    bool
 	pend    uint64
@@ -390,7 +392,7 @@ type EventSubscription struct {
 func (s *EventSubscription) notify(method string, params json.RawMessage) {
 	switch method {
 	case NotifEventsEvent:
-		var p eventParams
+		var p EventParams
 		if json.Unmarshal(params, &p) != nil {
 			return
 		}
@@ -401,7 +403,7 @@ func (s *EventSubscription) notify(method string, params json.RawMessage) {
 		}
 		if s.pend > 0 {
 			select {
-			case s.ch <- dropEnvelope(s.session, s.pend):
+			case s.ch <- DropEnvelope(s.session, s.pend):
 				s.pend = 0
 			default:
 			}
@@ -430,16 +432,28 @@ func (s *EventSubscription) finish() {
 func (s *EventSubscription) Close() { s.c.unsubscribe(s.id); s.finish() }
 
 // SubscribeEvents subscribes to a session's events (replay from f.FromSeq if >= 1).
-func (c *Client) SubscribeEvents(ctx context.Context, sess string, f session.EventFilter) (*EventSubscription, error) {
-	s := &EventSubscription{c: c, session: sess, ch: make(chan session.Envelope, subBuffer)}
+func (c *Client) SubscribeEvents(ctx context.Context, sess string, f EventFilter) (*EventSubscription, error) {
+	s := &EventSubscription{c: c, session: sess, ch: make(chan Envelope, subBuffer)}
 	s.C = s.ch
-	id, err := c.subscribe(ctx, "events.subscribe", eventsSubParams{Session: sess, FromSeq: f.FromSeq, Stream: f.Stream, Type: f.Type}, func(id uint64) router {
+	_, err := c.subscribe(ctx, MethodEventsSubscribe, EventsSubParams{Session: sess, FromSeq: f.FromSeq, Stream: f.Stream, Type: f.Type}, func(id uint64) router {
 		s.id = id
 		return s
 	})
 	if err != nil {
 		return nil, err
 	}
-	s.id = id
 	return s, nil
+}
+
+// Get returns the Info of one session (ErrNotFound if unknown).
+func (c *Client) Get(ctx context.Context, id string) (Info, error) {
+	var info Info
+	err := c.Call(ctx, MethodGet, SessionParams{Session: id}, &info)
+	return info, err
+}
+
+// Start releases a session created with CreateParams.Paused: its byte streams
+// start flowing. Subscribe to the streams first to receive all output.
+func (c *Client) Start(ctx context.Context, id string) error {
+	return c.Call(ctx, MethodStart, SessionParams{Session: id}, nil)
 }

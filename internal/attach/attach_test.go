@@ -13,6 +13,7 @@ import (
 
 	"github.com/jerrybalmer1/parallel.wire/internal/api"
 	"github.com/jerrybalmer1/parallel.wire/internal/session"
+	"github.com/jerrybalmer1/parallel.wire/wire"
 )
 
 type fakeSvc struct {
@@ -25,7 +26,7 @@ type fakeSvc struct {
 func (f *fakeSvc) Create(context.Context, session.CreateParams) (session.Info, error) {
 	return session.Info{}, nil
 }
-func (f *fakeSvc) List() []session.Info                      { return nil }
+func (f *fakeSvc) List(session.ListOptions) []session.Info   { return nil }
 func (f *fakeSvc) Get(string) (session.Info, error)          { return session.Info{}, session.ErrNotFound }
 func (f *fakeSvc) Kill(string, string) error                 { return nil }
 func (f *fakeSvc) CloseStdin(string) error                   { return nil }
@@ -90,7 +91,7 @@ func (l *lockedBuf) Write(p []byte) (int, error) {
 }
 func (l *lockedBuf) String() string { l.mu.Lock(); defer l.mu.Unlock(); return l.b.String() }
 
-func env(t *testing.T) (*fakeSvc, *api.Client) {
+func env(t *testing.T) (*fakeSvc, *wire.Client) {
 	dir, _ := os.MkdirTemp("", "at")
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	path := filepath.Join(dir, "w.sock")
@@ -103,7 +104,7 @@ func env(t *testing.T) (*fakeSvc, *api.Client) {
 	ctx, cancel := context.WithCancel(context.Background())
 	go srv.Serve(ctx, ln)
 	t.Cleanup(cancel)
-	c, err := api.Dial(context.Background(), path)
+	c, err := wire.Dial(context.Background(), path)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -10,12 +10,14 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/jerrybalmer1/parallel.wire/internal/session"
+	"github.com/jerrybalmer1/parallel.wire/wire"
 )
 
 type fakeSvc struct {
@@ -38,9 +40,13 @@ func (f *fakeSvc) Create(ctx context.Context, p session.CreateParams) (session.I
 	}
 	return session.Info{ID: "s1", Kind: p.Kind, Argv: p.Argv, State: session.StateRunning, Cols: p.Cols, Rows: p.Rows}, nil
 }
-func (f *fakeSvc) List() []session.Info { return nil }
+func (f *fakeSvc) List(session.ListOptions) []session.Info { return nil }
 func (f *fakeSvc) Get(id string) (session.Info, error) {
-	return session.Info{}, session.ErrNotFound
+	if id != "s1" {
+		return session.Info{}, fmt.Errorf("%w: %s", session.ErrNotFound, id)
+	}
+	code := 3
+	return session.Info{ID: "s1", Kind: wire.KindExec, State: session.StateExited, ExitCode: &code}, nil
 }
 func (f *fakeSvc) Kill(id, sig string) error {
 	if id != "s1" {
@@ -112,9 +118,9 @@ func setup(t *testing.T) (*fakeSvc, string, *Server) {
 	return f, path, srv
 }
 
-func dial(t *testing.T, path string) *Client {
+func dial(t *testing.T, path string) *wire.Client {
 	t.Helper()
-	c, err := Dial(context.Background(), path)
+	c, err := wire.Dial(context.Background(), path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,12 +134,14 @@ func TestSocketMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi.Mode().Perm() != 0o600 {
-		t.Fatalf("mode %v", fi.Mode().Perm())
-	}
-	di, _ := os.Stat(filepath.Dir(path))
-	if di.Mode().Perm() != 0o700 {
-		t.Fatalf("dir mode %v", di.Mode().Perm())
+	if runtime.GOOS != "windows" { // modes are a no-op on Windows
+		if fi.Mode().Perm() != 0o600 {
+			t.Fatalf("mode %v", fi.Mode().Perm())
+		}
+		di, _ := os.Stat(filepath.Dir(path))
+		if di.Mode().Perm() != 0o700 {
+			t.Fatalf("dir mode %v", di.Mode().Perm())
+		}
 	}
 	if _, err := Listen(path); err == nil {
 		t.Fatal("second Listen on live socket should fail")
@@ -167,6 +175,12 @@ func TestRPC(t *testing.T) {
 	if _, err := c.Create(ctx, session.CreateParams{Kind: "bad"}); !errors.Is(err, session.ErrInvalid) {
 		t.Fatalf("want invalid, got %v", err)
 	}
+	if g, err := c.Get(ctx, "s1"); err != nil || g.ID != "s1" || g.ExitCode == nil || *g.ExitCode != 3 {
+		t.Fatalf("get %+v %v", g, err)
+	}
+	if _, err := c.Get(ctx, "nope"); !errors.Is(err, session.ErrNotFound) {
+		t.Fatalf("get missing: %v", err)
+	}
 	l, err := c.List(ctx)
 	if err != nil || l == nil || len(l) != 0 {
 		t.Fatalf("list %v %v", l, err)
@@ -174,7 +188,7 @@ func TestRPC(t *testing.T) {
 	if err := c.Kill(ctx, "nope", ""); !errors.Is(err, session.ErrNotFound) {
 		t.Fatalf("want notfound, got %v", err)
 	}
-	var re *RPCError
+	var re *wire.RPCError
 	if err := c.Kill(ctx, "nope", ""); !errors.As(err, &re) || re.Code != -32001 {
 		t.Fatalf("code %v", err)
 	}
@@ -236,12 +250,12 @@ func rawConn(t *testing.T, path string) (net.Conn, *bufio.Reader) {
 func TestMalformedAndUnknown(t *testing.T) {
 	_, path, _ := setup(t)
 	nc, br := rawConn(t, path)
-	read := func() response {
+	read := func() wire.Response {
 		l, err := br.ReadBytes('\n')
 		if err != nil {
 			t.Fatal(err)
 		}
-		var r response
+		var r wire.Response
 		if err := json.Unmarshal(l, &r); err != nil {
 			t.Fatal(err)
 		}
@@ -286,7 +300,7 @@ func TestOversizeLine(t *testing.T) {
 		t.Fatal("connection should be closed")
 	}
 	// server still serves others
-	c, err := Dial(context.Background(), path)
+	c, err := wire.Dial(context.Background(), path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -416,7 +430,7 @@ func TestClientDisconnectFailsCalls(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("client not notified")
 	}
-	if _, err := c.List(context.Background()); !errors.Is(err, ErrClosed) {
+	if _, err := c.List(context.Background()); !errors.Is(err, wire.ErrConnClosed) {
 		t.Fatal(err)
 	}
 }

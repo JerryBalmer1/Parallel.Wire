@@ -24,6 +24,7 @@ import (
 	"github.com/jerrybalmer1/parallel.wire/internal/proto"
 	"github.com/jerrybalmer1/parallel.wire/internal/session"
 	"github.com/jerrybalmer1/parallel.wire/internal/transport"
+	"github.com/jerrybalmer1/parallel.wire/wire"
 )
 
 var wireBin string
@@ -46,7 +47,8 @@ type env struct {
 	t     *testing.T
 	state string
 	mgr   *session.Manager
-	cl    *api.Client
+	cl    *wire.Client
+	sock  string
 }
 
 func newEnv(t *testing.T, tr transport.Transport) *env {
@@ -65,12 +67,12 @@ func newEnv(t *testing.T, tr transport.Transport) *env {
 	srv := api.NewServer(mgr, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	go srv.Serve(ctx, ln)
-	cl, err := api.Dial(ctx, sock)
+	cl, err := wire.Dial(ctx, sock)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cl.Close(); cancel(); srv.Close(); mgr.Close() })
-	return &env{t: t, state: state, mgr: mgr, cl: cl}
+	return &env{t: t, state: state, mgr: mgr, cl: cl, sock: sock}
 }
 
 func ctx(t *testing.T) context.Context {
@@ -110,7 +112,7 @@ func (e *env) file(id, name string) []byte {
 	return b
 }
 
-func collectEvents(t *testing.T, sub *api.EventSubscription) []session.Envelope {
+func collectEvents(t *testing.T, sub *wire.EventSubscription) []session.Envelope {
 	t.Helper()
 	var out []session.Envelope
 	timeout := time.After(15 * time.Second)
@@ -174,8 +176,8 @@ func TestEventsAndReplay(t *testing.T) {
 	if len(got) != 1 || got[0].Origin != "child" || got[0].Type != "text" || got[0].Stream != "build" || string(got[0].Data) != `"hi"` {
 		t.Fatalf("filtered: %+v", got)
 	}
-	// NOTE: seq is 2, not 1: session.started is seq 1 (gapless per-session seq
-	// shared with daemon events). See final report.
+	// seq is 2: session.started is seq 1 (one gapless per-session seq
+	// shared with daemon events).
 	if got[0].Seq != 2 {
 		t.Fatalf("seq %d", got[0].Seq)
 	}

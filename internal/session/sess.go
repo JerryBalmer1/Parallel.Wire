@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jerrybalmer1/parallel.wire/internal/proto"
@@ -41,10 +42,13 @@ type sess struct {
 	done     bool // finalized: logs closed, subscribers closed
 
 	spawned       bool
+	startedEmit   bool // session.started emitted (seq 1); kill refused before
 	exitedMsg     bool
-	killEmitted   bool
-	killSig       string
 	killTimer     *time.Timer
+	paused        bool        // created Paused: streams not yet opened (guarded by mu)
+	pauseTimer    *time.Timer // ends a paused session nobody started
+	draining      atomic.Bool // shim reported exited: streams are read until idle for ExitDrain
+	metaMu        sync.Mutex  // serializes meta.json writes (snapshot taken inside)
 	stdinClosed   bool
 	streamEnded   map[string]bool
 	evlog         *record.EventLog
@@ -198,10 +202,36 @@ func (s *sess) handleLine(line []byte) {
 
 // ---- stream readers --------------------------------------------------------------
 
-func (s *sess) readOutput(name string, rd io.Reader) {
+// armDrain arms the idle deadline once the shim reported exited. It is called
+// before every Read, i.e. after the daemon finished processing the previous
+// chunk, so time spent recording/fanning out never counts as idle time.
+func (s *sess) armDrain(st yamuxStream) {
+	if s.draining.Load() {
+		st.SetReadDeadline(time.Now().Add(s.m.o.ExitDrain))
+	}
+}
+
+// beginDrain is called when the shim reported exited. Bytes already sent are
+// still read; a stream that then stays silent for ExitDrain is abandoned.
+func (s *sess) beginDrain() {
+	s.draining.Store(true)
+	d := time.Now().Add(s.m.o.ExitDrain)
+	s.mu.Lock()
+	streams := make([]yamuxStream, 0, len(s.streams))
+	for _, st := range s.streams {
+		streams = append(streams, st)
+	}
+	s.mu.Unlock()
+	for _, st := range streams {
+		st.SetReadDeadline(d)
+	}
+}
+
+func (s *sess) readOutput(name string, rd yamuxStream) {
 	defer s.readersWG.Done()
 	buf := make([]byte, 32<<10)
 	for {
+		s.armDrain(rd)
 		n, err := rd.Read(buf)
 		if n > 0 {
 			s.onData(name, buf[:n])
@@ -254,12 +284,13 @@ func (s *sess) streamEOF(name string) {
 	s.mu.Unlock()
 }
 
-func (s *sess) readEvents(rd io.Reader) {
+func (s *sess) readEvents(rd yamuxStream) {
 	defer s.readersWG.Done()
 	buf := make([]byte, 32<<10)
 	var line []byte
 	discarding := false
 	for {
+		s.armDrain(rd)
 		n, err := rd.Read(buf)
 		chunk := buf[:n]
 		for len(chunk) > 0 {
@@ -302,18 +333,23 @@ func (s *sess) readEvents(rd io.Reader) {
 
 // ---- lifecycle ----------------------------------------------------------------------
 
-// abort decides the session is dead locally: records session.killed if it was
-// still running, force-closes its streams and lets run() finalize.
-func (s *sess) abort(reason string) {
+// abort decides the session is dead locally: records session.killed{reason}
+// if it was still running AND the shim never reported exited (an exited report
+// always wins: the session then ends as exited), force-closes its streams and
+// lets run() finalize. reason is one of the Kill* constants; detail is free text.
+func (s *sess) abort(reason, detail string) {
 	s.mu.Lock()
 	if s.done {
 		s.mu.Unlock()
 		return
 	}
-	if s.state == StateRunning {
+	if s.state == StateRunning && !s.exitedMsg {
 		s.state = StateKilled
-		s.killEmitted = true
-		s.emitLocked(OriginDaemon, EvSessionKilled, "", map[string]any{"reason": reason})
+		d := map[string]any{"reason": reason}
+		if detail != "" {
+			d["detail"] = detail
+		}
+		s.emitLocked(OriginDaemon, EvSessionKilled, "", d)
 	}
 	s.mu.Unlock()
 	s.forceClose()
@@ -341,19 +377,19 @@ func (s *sess) run() {
 	case <-s.exitedCh:
 	case <-s.abortCh:
 	}
-	t := time.NewTimer(s.m.o.ExitDrain)
+	// After exited the readers drain until their streams end or stay idle for
+	// ExitDrain (read deadlines, see armDrain). After a local abort the streams
+	// were force-closed and only a short grace is allowed.
 	select {
 	case <-readersDone:
-	case <-t.C:
-		s.forceClose()
-		t2 := time.NewTimer(2 * time.Second)
+	case <-s.abortCh:
+		t := time.NewTimer(2 * time.Second)
 		select {
 		case <-readersDone:
-		case <-t2.C:
+		case <-t.C:
 		}
-		t2.Stop()
+		t.Stop()
 	}
-	t.Stop()
 	s.finalize()
 }
 
@@ -401,24 +437,27 @@ func (s *sess) finalize() {
 		s.c.remove(s)
 	}
 	s.m.active.Add(-1)
+	s.writeMeta()
 	close(s.doneCh)
+	s.m.noteFinished(s)
 }
 
 // ---- control-plane events from the shim ------------------------------------------------
 
+// killGraceExpired: KILL was sent and the shim never reported exited within
+// KillGrace; the daemon ends the session itself (best-effort cleanup).
 func (s *sess) killGraceExpired() {
 	s.mu.Lock()
-	if s.done {
+	if s.done || s.exitedMsg {
 		s.mu.Unlock()
 		return
 	}
-	sig := s.killSig
 	s.mu.Unlock()
-	if sig != "KILL" && s.c != nil {
+	if s.c != nil {
 		s.c.send(&proto.Signal{ID: s.id, Sig: "KILL"}) // best effort
+		s.c.noteForced(s.id)
 	}
-	s.c.noteForced(s.id)
-	s.abort("kill grace expired")
+	s.abort(KillTimeout, "no exit within kill grace after KILL")
 }
 
 // ---- public operations -----------------------------------------------------------------
@@ -441,6 +480,8 @@ func (s *sess) running() bool {
 	return !s.done && !s.exitedMsg && s.state == StateRunning
 }
 
+// kill delivers sig. It never changes the state: the session only ends when
+// the shim reports exited, or when the daemon gives up (KillGrace after KILL).
 func (s *sess) kill(sig string) error {
 	if sig == "" {
 		sig = "KILL"
@@ -449,18 +490,13 @@ func (s *sess) kill(sig string) error {
 		return fmt.Errorf("%w: signal %q", ErrInvalid, sig)
 	}
 	s.mu.Lock()
-	if s.done || s.exitedMsg || s.c == nil {
+	if s.done || s.exitedMsg || s.c == nil || !s.startedEmit || s.state != StateRunning {
 		s.mu.Unlock()
 		return ErrNotRunning
 	}
-	if !s.killEmitted {
-		s.killEmitted = true
-		s.state = StateKilled
-		s.killSig = sig
-		s.emitLocked(OriginDaemon, EvSessionKilled, "", map[string]any{"sig": sig, "reason": "requested"})
+	s.emitLocked(OriginDaemon, EvSessionSignaled, "", map[string]any{"sig": sig})
+	if sig == "KILL" && s.killTimer == nil {
 		s.killTimer = time.AfterFunc(s.m.o.KillGrace, s.killGraceExpired)
-	} else if sig == "KILL" {
-		s.killSig = sig
 	}
 	s.mu.Unlock()
 	return s.c.send(&proto.Signal{ID: s.id, Sig: sig})
@@ -546,15 +582,46 @@ func (s *sess) resize(cols, rows int) error {
 	return nil
 }
 
+var errScreenGone = errors.New("session: screen released")
+
 func (s *sess) snapshot() (Snapshot, error) {
-	if s.kind != proto.KindPTY || s.scr == nil {
+	if s.kind != proto.KindPTY {
 		return Snapshot{}, fmt.Errorf("%w: snapshot needs a pty session", ErrInvalid)
 	}
 	s.mu.Lock()
-	scr := s.scr
-	s.mu.Unlock()
-	sn := scr.Snapshot()
+	defer s.mu.Unlock()
+	if s.scr == nil {
+		return Snapshot{}, errScreenGone
+	}
+	sn := s.scr.Snapshot()
 	return Snapshot{Cols: sn.Cols, Rows: sn.Rows, CursorX: sn.CursorX, CursorY: sn.CursorY, Lines: sn.Lines}, nil
+}
+
+// release frees the screen model of an evicted (finished) session.
+func (s *sess) release() {
+	s.mu.Lock()
+	scr := s.scr
+	s.scr = nil
+	s.mu.Unlock()
+	if c, ok := scr.(io.Closer); ok {
+		c.Close()
+	}
+}
+
+// writeMeta atomically rewrites meta.json with the current Info.
+func (s *sess) writeMeta() {
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	if err := writeMetaFile(s.dir, s.info()); err != nil {
+		s.m.log.Warn("meta.json write failed", "session", s.id, "err", err)
+	}
+}
+
+func (s *sess) emitStarted() {
+	s.mu.Lock()
+	s.emitLocked(OriginDaemon, EvSessionStarted, "", map[string]any{"kind": s.kind, "argv": s.argv, "cols": s.cols, "rows": s.rows})
+	s.startedEmit = true
+	s.mu.Unlock()
 }
 
 func (s *sess) subscribeStream(stream string) (*StreamSub, error) {

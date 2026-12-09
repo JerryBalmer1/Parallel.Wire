@@ -113,7 +113,17 @@ func (c *conn) takeForced(id string) bool {
 
 // shutdown tears the connection down exactly once. violation records
 // protocol.violation in daemon.ndjson and in every session on the connection.
+// Sessions still running are ended by the daemon with session.killed reason
+// protocol_violation (violation) or connection_lost.
 func (c *conn) shutdown(violation bool, reason string) {
+	kr := KillConnectionLost
+	if violation {
+		kr = KillProtocolViolation
+	}
+	c.shutdownAs(kr, violation, reason)
+}
+
+func (c *conn) shutdownAs(killReason string, violation bool, reason string) {
 	c.mu.Lock()
 	if c.dead {
 		c.mu.Unlock()
@@ -138,7 +148,7 @@ func (c *conn) shutdown(violation bool, reason string) {
 		c.m.log.Info("shim connection closed", "reason", reason)
 	}
 	for _, s := range sessions {
-		s.abort(reason)
+		s.abort(killReason, reason)
 	}
 	if c.ys != nil {
 		c.ys.Close()
@@ -222,6 +232,7 @@ func (c *conn) route(msg any) bool {
 			c.shutdown(true, "unexpected exited for session "+m.ID)
 			return false
 		}
+		s.beginDrain()
 		close(s.exitedCh)
 	case *proto.Error:
 		if m.ID == "" {
@@ -242,7 +253,7 @@ func (c *conn) route(msg any) bool {
 			default:
 			}
 		} else {
-			s.abort("shim error: " + m.Message)
+			s.abort(KillConnectionLost, "shim error: "+m.Message)
 		}
 	default:
 		c.shutdown(true, fmt.Sprintf("disallowed control message %T from shim", msg))

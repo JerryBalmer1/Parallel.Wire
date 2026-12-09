@@ -443,22 +443,38 @@ func TestPTY(t *testing.T) {
 	}
 }
 
+func killedReason(t *testing.T, e Envelope) string {
+	t.Helper()
+	var d struct{ Reason string }
+	if err := json.Unmarshal(e.Data, &d); err != nil {
+		t.Fatal(err)
+	}
+	return d.Reason
+}
+
 func TestKillPath(t *testing.T) {
 	scripts := map[string]childScript{
-		"sleeper": func(c *fakeChild) {
-			sig := <-c.sigs
-			if sig == "TERM" {
-				c.finish(-1, "TERM")
+		// trap "exit 0" TERM; sleep 30
+		"trapper": func(c *fakeChild) {
+			if <-c.sigs == "TERM" {
+				c.finish(0, "")
 			}
 		},
-		"stubborn": func(c *fakeChild) { // ignores everything except KILL after the grace period
-			<-c.sigs
-			<-c.sigs
+		// ignores everything but KILL
+		"ignorer": func(c *fakeChild) {
+			for sig := range c.sigs {
+				if sig == "KILL" {
+					c.finish(-1, "KILL")
+					return
+				}
+			}
 		},
+		"silent": func(c *fakeChild) { select {} },
 	}
 	m, _ := newTestMgr(t, goodShim(scripts))
 
-	info, err := m.Create(ctx5(), CreateParams{Kind: "exec", Argv: []string{"sleeper"}})
+	// TERM delivered, child exits 0: exited (not killed), signaled before exited.
+	info, err := m.Create(ctx5(), CreateParams{Kind: "exec", Argv: []string{"trapper"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -470,45 +486,98 @@ func TestKillPath(t *testing.T) {
 	}
 	waitDone(t, m, info.ID)
 	fin, _ := m.Get(info.ID)
-	if fin.State != StateKilled || fin.ExitCode == nil || *fin.ExitCode != -1 || fin.Signal != "TERM" {
+	if fin.State != StateExited || fin.ExitCode == nil || *fin.ExitCode != 0 {
 		t.Fatalf("%+v", fin)
 	}
 	sub, _ := m.SubscribeEvents(info.ID, EventFilter{FromSeq: 1})
 	evs := collect(t, sub)
-	if strings.Join(types(evs), ",") != "session.started,session.killed" {
+	if strings.Join(types(evs), ",") != "session.started,session.signaled,session.exited" {
 		t.Fatalf("%v", types(evs))
 	}
-	if !strings.Contains(string(evs[1].Data), `"sig":"TERM"`) {
-		t.Fatalf("%s", evs[1].Data)
+	if !strings.Contains(string(evs[1].Data), `"sig":"TERM"`) || evs[1].Origin != OriginDaemon {
+		t.Fatalf("%+v", evs[1])
 	}
 	if err := m.Kill(info.ID, ""); !errors.Is(err, ErrNotRunning) {
 		t.Fatal(err)
 	}
 
-	// shim never confirms: the daemon decides locally after KillGrace.
-	info2, err := m.Create(ctx5(), CreateParams{Kind: "exec", Argv: []string{"stubborn"}})
+	// A child that ignores INT keeps running: only session.signaled, no timer.
+	ig, err := m.Create(ctx5(), CreateParams{Kind: "exec", Argv: []string{"ignorer"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	live, _ := m.SubscribeEvents(info2.ID, EventFilter{FromSeq: 1})
-	st := time.Now()
-	if err := m.Kill(info2.ID, "TERM"); err != nil {
+	live, _ := m.SubscribeEvents(ig.ID, EventFilter{FromSeq: 1})
+	if err := m.Kill(ig.ID, "INT"); err != nil {
 		t.Fatal(err)
 	}
-	waitDone(t, m, info2.ID)
+	time.Sleep(3 * m.o.KillGrace) // well past KillGrace: no timer may fire
+	if i, _ := m.Get(ig.ID); i.State != StateRunning {
+		t.Fatalf("after INT: %+v", i)
+	}
+	// KILL: signaled{KILL}; the shim reports exited -> exited, never killed.
+	if err := m.Kill(ig.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	waitDone(t, m, ig.ID)
+	fin, _ = m.Get(ig.ID)
+	if fin.State != StateExited || fin.ExitCode == nil || *fin.ExitCode != -1 || fin.Signal != "KILL" {
+		t.Fatalf("%+v", fin)
+	}
+	evs = collect(t, live)
+	if got := strings.Join(types(evs), ","); got != "session.started,session.signaled,session.signaled,session.exited" {
+		t.Fatalf("%s", got)
+	}
+	if !strings.Contains(string(evs[1].Data), `"INT"`) || !strings.Contains(string(evs[2].Data), `"KILL"`) {
+		t.Fatalf("%s %s", evs[1].Data, evs[2].Data)
+	}
+
+	// KILL with a silent shim: the daemon ends it itself after KillGrace.
+	si, err := m.Create(ctx5(), CreateParams{Kind: "exec", Argv: []string{"silent"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	live, _ = m.SubscribeEvents(si.ID, EventFilter{FromSeq: 1})
+	st := time.Now()
+	if err := m.Kill(si.ID, "KILL"); err != nil {
+		t.Fatal(err)
+	}
+	waitDone(t, m, si.ID)
 	if d := time.Since(st); d < 250*time.Millisecond || d > 5*time.Second {
 		t.Fatalf("grace %v", d)
 	}
-	fin, _ = m.Get(info2.ID)
+	fin, _ = m.Get(si.ID)
 	if fin.State != StateKilled || fin.ExitCode != nil {
 		t.Fatalf("%+v", fin)
 	}
-	if got := types(collect(t, live)); strings.Join(got, ",") != "session.started,session.killed" {
-		t.Fatalf("%v", got)
+	evs = collect(t, live)
+	if got := strings.Join(types(evs), ","); got != "session.started,session.signaled,session.killed" {
+		t.Fatalf("%s", got)
+	}
+	if r := killedReason(t, evs[2]); r != KillTimeout {
+		t.Fatalf("reason %q", r)
+	}
+	for i, e := range evs {
+		if e.Seq != uint64(i+1) {
+			t.Fatalf("seq gap: %+v", e)
+		}
 	}
 	// the connection survived: another session works
 	if _, err := m.Create(ctx5(), CreateParams{Kind: "exec", Argv: []string{"nothing"}}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A non-KILL signal never starts the kill-grace timer.
+func TestSignalThenSilentTERMDoesNotStartTimer(t *testing.T) {
+	scripts := map[string]childScript{"silent": func(c *fakeChild) { select {} }}
+	m, _ := newTestMgr(t, goodShim(scripts))
+	info, _ := m.Create(ctx5(), CreateParams{Kind: "exec", Argv: []string{"silent"}})
+	if err := m.Kill(info.ID, "TERM"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(3 * m.o.KillGrace)
+	if i, _ := m.Get(info.ID); i.State != StateRunning {
+		t.Fatalf("%+v", i)
 	}
 }
 
@@ -672,7 +741,7 @@ func TestHostileShims(t *testing.T) {
 				i, _ := m.Get("victim")
 				sub, _ := m.SubscribeEvents("victim", EventFilter{FromSeq: 1})
 				ts := strings.Join(types(collect(t, sub)), ",")
-				if i.State != StateKilled || !strings.Contains(ts, EvProtocolViolation) || !strings.Contains(ts, EvSessionKilled) {
+				if i.State != StateKilled || !strings.Contains(ts, EvProtocolViolation) || !strings.Contains(ts, EvSessionKilled) || !strings.Contains(ts, EvProtocolViolation+","+EvSessionKilled) {
 					t.Fatalf("%+v %s", i, ts)
 				}
 			}
@@ -739,7 +808,7 @@ func TestMaxSessionsAndClose(t *testing.T) {
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
 	}
-	for _, i := range m.List() {
+	for _, i := range m.List(ListOptions{}) {
 		if i.State != StateKilled {
 			t.Fatalf("%+v", i)
 		}

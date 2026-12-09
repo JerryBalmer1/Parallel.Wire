@@ -3,12 +3,15 @@
 package shim
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"io"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -330,4 +333,134 @@ func TestControlCloseKillsChildren(t *testing.T) {
 	if err := syscall.Kill(pid, 0); err != syscall.ESRCH {
 		t.Fatalf("child still alive: %v", err)
 	}
+}
+
+// slowRead drains r in 32 KiB reads, sleeping delay between reads (throttle).
+func slowRead(t *testing.T, r io.Reader, delay time.Duration) (int64, [32]byte) {
+	t.Helper()
+	hs := sha256.New()
+	buf := make([]byte, 32*1024)
+	var n int64
+	for {
+		k, err := r.Read(buf)
+		hs.Write(buf[:k])
+		n += int64(k)
+		if err != nil {
+			if err != io.EOF {
+				t.Errorf("slow read: %v", err)
+			}
+			break
+		}
+		time.Sleep(delay)
+	}
+	var sum [32]byte
+	copy(sum[:], hs.Sum(nil))
+	return n, sum
+}
+
+func expectedSum(b byte, n int64) [32]byte {
+	hs := sha256.New()
+	chunk := bytes.Repeat([]byte{b}, 32*1024)
+	for n > 0 {
+		k := int64(len(chunk))
+		if n < k {
+			k = n
+		}
+		hs.Write(chunk[:k])
+		n -= k
+	}
+	var sum [32]byte
+	copy(sum[:], hs.Sum(nil))
+	return sum
+}
+
+// 20 MiB read at ~1 MiB/s (32 KiB per 31 ms) after the child has already
+// exited: far longer than the 2 s idle bound, yet every byte must arrive.
+func TestSlowReaderNoOutputCut(t *testing.T) {
+	const total = 20 << 20
+	h := start(t)
+	h.ready()
+	st := h.spawn(&proto.Spawn{ID: "s", Kind: proto.KindExec, Argv: []string{"sh", "-c", `head -c 20971520 /dev/zero | tr '\0' x`}})
+	st["stdin"].Close()
+	go io.Copy(io.Discard, st["stderr"])
+	go io.Copy(io.Discard, st["events"])
+	n, sum := slowRead(t, st["stdout"], 31*time.Millisecond)
+	if n != total || sum != expectedSum('x', total) {
+		t.Fatalf("got %d bytes (want %d) or checksum mismatch", n, total)
+	}
+	if e := h.exited(); e.Code != 0 {
+		t.Fatalf("%+v", e)
+	}
+}
+
+func TestSlowReaderPTYNoOutputCut(t *testing.T) {
+	h := start(t)
+	h.ready()
+	st := h.spawn(&proto.Spawn{ID: "sp", Kind: proto.KindPTY, Cols: 80, Rows: 24,
+		Argv: []string{"sh", "-c", `head -c 4194304 /dev/zero | tr '\0' x; printf END`}})
+	go io.Copy(io.Discard, st["events"])
+	var got bytes.Buffer
+	buf := make([]byte, 16*1024)
+	for {
+		k, err := st["pty"].Read(buf)
+		got.Write(buf[:k])
+		if err != nil {
+			break
+		}
+		time.Sleep(31 * time.Millisecond) // ~512 KiB/s: > 8 s total
+	}
+	b := got.Bytes()
+	// pty line discipline may translate; no newlines are emitted, so counts hold.
+	if len(b) != 4<<20+3 || !bytes.HasSuffix(b, []byte("xEND")) || bytes.Count(b, []byte("x")) != 4<<20 {
+		t.Fatalf("pty output: %d bytes", len(b))
+	}
+	if e := h.exited(); e.Code != 0 {
+		t.Fatalf("%+v", e)
+	}
+}
+
+// A descendant keeps an inherited pipe open and silent after the leader exits:
+// the stream must still deliver data, FIN after ~2 s idle, then exited.
+func testHeldPipe(t *testing.T, script, stream, want string) {
+	h := start(t)
+	h.ready()
+	pidFile := t.TempDir() + "/pid"
+	st := h.spawn(&proto.Spawn{ID: "b", Kind: proto.KindExec, Argv: []string{"sh", "-c", strings.ReplaceAll(script, "PIDFILE", pidFile)}})
+	st["stdin"].Close()
+	t0 := time.Now()
+	go io.Copy(io.Discard, st["stderr"])
+	var others sync.WaitGroup
+	for _, name := range []string{"stdout", "events"} {
+		if name == stream {
+			continue
+		}
+		others.Add(1)
+		go func() { defer others.Done(); io.Copy(io.Discard, st[name]) }()
+	}
+	if got := readAll(t, st[stream]); got != want {
+		t.Fatalf("%s %q", stream, got)
+	}
+	e := h.exited()
+	el := time.Since(t0)
+	if e.Code != 0 {
+		t.Fatalf("%+v", e)
+	}
+	if el < 1500*time.Millisecond || el > 5*time.Second {
+		t.Fatalf("exited after %v, want ~2 s idle bound", el)
+	}
+	others.Wait()
+	// Stray sleep: killed by the process-group kill on shutdown; ensure here.
+	if b, err := os.ReadFile(pidFile); err == nil {
+		if p, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
+			syscall.Kill(p, syscall.SIGKILL)
+		}
+	}
+}
+
+func TestBackgroundDescendantHoldsStdout(t *testing.T) {
+	testHeldPipe(t, "sleep 30 & echo $! > PIDFILE; echo hi", "stdout", "hi\n")
+}
+
+func TestBackgroundDescendantHoldsEvents(t *testing.T) {
+	testHeldPipe(t, "sleep 30 >/dev/null 2>&1 3>&3 & echo $! > PIDFILE; echo '{}' >&3", "events", "{}\n")
 }

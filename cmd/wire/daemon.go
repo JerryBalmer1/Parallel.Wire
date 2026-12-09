@@ -8,11 +8,13 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"syscall"
 
 	"github.com/jerrybalmer1/parallel.wire/internal/api"
 	"github.com/jerrybalmer1/parallel.wire/internal/session"
 	"github.com/jerrybalmer1/parallel.wire/internal/transport"
+	"github.com/jerrybalmer1/parallel.wire/wire"
 )
 
 // defaultStateDir is $XDG_STATE_HOME/wire, else <os.UserCacheDir()>/wire/state
@@ -35,7 +37,7 @@ func runDaemon(args []string) int {
 	tname := fs.String("transport", "local", "transport: local|podman")
 	container := fs.String("container", "", "podman transport: container name")
 	wirePath := fs.String("wire-path", "/wire", "podman transport: path of the wire binary inside the container")
-	runtime := fs.String("runtime", "", "podman transport: podman|docker (default: detect)")
+	rtName := fs.String("runtime", "", "podman transport: podman|docker (default: detect)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -47,18 +49,22 @@ func runDaemon(args []string) int {
 		*stateDir = defaultStateDir()
 	}
 	if *socket == "" {
-		*socket = api.DefaultSocketPath()
+		*socket = wire.DefaultSocketPath()
 	}
 	var tr transport.Transport
 	switch *tname {
 	case "local":
+		if msg := localTransportProblem(runtime.GOOS); msg != "" {
+			fmt.Fprintln(os.Stderr, msg)
+			return 2
+		}
 		tr = transport.NewLocal("")
 	case "podman":
 		if *container == "" {
 			fmt.Fprintln(os.Stderr, "wire daemon: --transport podman requires --container")
 			return 2
 		}
-		tr = transport.NewPodman(*container, *wirePath, *runtime)
+		tr = transport.NewPodman(*container, *wirePath, *rtName)
 	default:
 		fmt.Fprintf(os.Stderr, "wire daemon: unknown transport %q\n", *tname)
 		return 2
@@ -94,4 +100,14 @@ func runDaemon(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// localTransportProblem returns a startup error message if the local
+// transport cannot work on goos (the shim is linux-only), else "".
+func localTransportProblem(goos string) string {
+	if goos == "linux" {
+		return ""
+	}
+	return "wire daemon: --transport local requires a linux host (the shim is linux-only); " +
+		"use --transport podman --container NAME [--runtime podman|docker]"
 }

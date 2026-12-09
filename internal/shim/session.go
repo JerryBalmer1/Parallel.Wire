@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -44,12 +45,15 @@ type session struct {
 	reaped  bool
 
 	exitCh chan struct{} // closed once the child is reaped
+	exited atomic.Bool   // set once the child is reaped (by run, before armIdle)
 	status syscall.WaitStatus
 
-	stdinW    *os.File
-	stdinOnce sync.Once
-	readEnds  map[string]*os.File // exec: stdout, stderr, events; pty: events
-	ptmx      *os.File
+	stdinW     *os.File
+	stdinOnce  sync.Once
+	readEnds   map[string]*os.File // exec: stdout, stderr, events; pty: events
+	ptmx       *os.File
+	ptmxMu     sync.Mutex // serializes resize against closing the pty master
+	ptmxClosed bool
 }
 
 func (srv *server) startSession(sp *proto.Spawn) (*session, error) {
@@ -176,6 +180,11 @@ func (s *session) resize(cols, rows int) error {
 	if s.ptmx == nil {
 		return errors.New("not a pty session")
 	}
+	s.ptmxMu.Lock()
+	defer s.ptmxMu.Unlock()
+	if s.ptmxClosed {
+		return errors.New("pty closed")
+	}
 	return pty.Setsize(s.ptmx, &pty.Winsize{Rows: uint16(rows), Cols: uint16(cols)})
 }
 
@@ -216,20 +225,11 @@ func (s *session) run() {
 	}
 
 	<-s.exitCh
-	select {
-	case <-outsDone:
-	case <-time.After(drainTimeout):
-		for _, f := range s.readEnds {
-			f.Close()
-		}
-		if s.ptmx != nil {
-			s.ptmx.Close()
-		}
-		select {
-		case <-outsDone:
-		case <-time.After(time.Second):
-		}
-	}
+	// Output is never cut: bytes the child already wrote are always delivered.
+	// After exit only idle time on the child side is bounded (see pump); time
+	// blocked writing to the daemon never counts.
+	s.armIdle()
+	<-outsDone
 	s.closeAll()
 
 	s.mu.Lock()
@@ -250,13 +250,54 @@ func (s *session) run() {
 	s.srv.send(ex)
 }
 
+// armIdle starts the post-exit idle bound on reads already in flight.
+func (s *session) armIdle() {
+	s.exited.Store(true)
+	dl := time.Now().Add(drainTimeout)
+	for _, f := range s.readEnds {
+		_ = f.SetReadDeadline(dl)
+	}
+	if s.ptmx != nil {
+		_ = s.ptmx.SetReadDeadline(dl)
+	}
+}
+
+// pump copies src to dst with one fixed buffer (bounded memory). Before the
+// child exits reads block indefinitely. After exit, a drainTimeout read
+// deadline is re-armed before every read, so a pipe held open by a descendant
+// is abandoned only after drainTimeout with nothing readable; time spent
+// blocked in dst.Write is never measured. Any read error (EOF, EIO from a
+// pty, deadline) ends the stream.
+func (s *session) pump(dst io.Writer, src *os.File) {
+	buf := make([]byte, 32*1024)
+	for {
+		if s.exited.Load() {
+			_ = src.SetReadDeadline(time.Now().Add(drainTimeout))
+		}
+		n, err := src.Read(buf)
+		if n > 0 {
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
 func (s *session) closeAll() {
 	s.closeStdin()
 	for _, f := range s.readEnds {
 		f.Close()
 	}
 	if s.ptmx != nil {
-		s.ptmx.Close()
+		s.ptmxMu.Lock()
+		if !s.ptmxClosed {
+			s.ptmxClosed = true
+			s.ptmx.Close()
+		}
+		s.ptmxMu.Unlock()
 	}
 	s.mu.Lock()
 	for _, st := range s.streams {
@@ -273,7 +314,7 @@ func (s *session) startPumps() <-chan struct{} {
 		outs.Add(1)
 		go func() {
 			defer outs.Done()
-			_, _ = io.Copy(dst, src) // pty read ends with EIO; treated as EOF
+			s.pump(dst, src)
 			_ = dst.Close()
 		}()
 	}
