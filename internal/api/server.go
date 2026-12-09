@@ -302,6 +302,10 @@ func (c *conn) handleLine(line []byte) {
 		c.reply(req.ID, nil, &wire.RPCError{Code: wire.CodeInvalidRequest, Message: "invalid request"})
 		return
 	}
+	if req.Method == wire.MethodWait {
+		c.startWait(&req)
+		return
+	}
 	var result any
 	var err error
 	func() {
@@ -322,11 +326,63 @@ func (c *conn) handleLine(line []byte) {
 	}
 	if sub, ok := result.(*pendingSub); ok {
 		// Response must be queued before the pump can emit notifications.
-		c.reply(req.ID, wire.SubResult{Subscription: sub.id}, nil)
+		c.reply(req.ID, wire.SubResult{Subscription: sub.id, Snapshot: sub.snap}, nil)
 		sub.start()
 		return
 	}
 	c.reply(req.ID, result, nil)
+}
+
+// startWait serves session.wait asynchronously: a long wait must not block the
+// connection's other requests. The wait's context is cancelled when the
+// connection closes; then no reply is attempted. The response is sent exactly
+// once. Params are decoded synchronously so malformed requests fail fast.
+func (c *conn) startWait(req *wire.Request) {
+	var p wire.WaitParams
+	if err := decode(req.Params, &p); err != nil {
+		if len(req.ID) > 0 {
+			c.reply(req.ID, nil, toRPCError(err))
+		}
+		return
+	}
+	id := append(json.RawMessage(nil), req.ID...)
+	ctx, cancel := context.WithCancel(context.Background())
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		defer cancel()
+		go func() {
+			select {
+			case <-c.done:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		var res wire.WaitResult
+		var err error
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					c.s.log.Error("api: handler panic", "method", wire.MethodWait, "panic", r)
+					err = fmt.Errorf("internal error")
+				}
+			}()
+			res, err = c.s.svc.Wait(ctx, p)
+		}()
+		select {
+		case <-c.done:
+			return
+		default:
+		}
+		if len(id) == 0 {
+			return
+		}
+		if err != nil {
+			c.reply(id, nil, toRPCError(err))
+			return
+		}
+		c.reply(id, res, nil)
+	}()
 }
 
 func invalid(format string, a ...any) error {
@@ -441,11 +497,20 @@ func (c *conn) dispatch(req *wire.Request) (any, error) {
 		if err := decode(req.Params, &p); err != nil {
 			return nil, err
 		}
-		sub, err := svc.SubscribeStream(p.Session, p.Stream)
+		var sub *session.StreamSub
+		var snap *session.Snapshot
+		var err error
+		if p.Snapshot {
+			sub, snap, err = svc.SubscribeStreamSnapshot(p.Session, p.Stream)
+		} else {
+			sub, err = svc.SubscribeStream(p.Session, p.Stream)
+		}
 		if err != nil {
 			return nil, err
 		}
-		return c.newSub(func(id uint64) { c.pumpStream(id, p.Session, p.Stream, sub) }, sub.Close), nil
+		ps := c.newSub(func(id uint64) { c.pumpStream(id, p.Session, p.Stream, sub) }, sub.Close)
+		ps.snap = snap
+		return ps, nil
 	case wire.MethodEventsSubscribe:
 		var p wire.EventsSubParams
 		if err := decode(req.Params, &p); err != nil {
@@ -476,6 +541,7 @@ func (c *conn) dispatch(req *wire.Request) (any, error) {
 
 type pendingSub struct {
 	id    uint64
+	snap  *session.Snapshot
 	start func()
 }
 

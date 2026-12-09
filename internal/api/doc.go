@@ -12,8 +12,9 @@
 //	session.input{session,data(base64)} -> {}
 //	session.resize{session,cols,rows} -> {}
 //	session.snapshot{session} -> Snapshot
+//	session.wait{session,text?,regex?,stable_ms?,hash_not?,exited?,timeout_ms?} -> WaitResult
 //	session.close_stdin{session} -> {}
-//	stream.subscribe{session,stream} -> {subscription}
+//	stream.subscribe{session,stream,snapshot?} -> {subscription,snapshot?}
 //	events.subscribe{session,from_seq?,stream?,type?} -> {subscription}
 //	unsubscribe{subscription} -> {}
 //
@@ -27,16 +28,23 @@
 // Error codes: -32700 parse error, -32600 invalid request, -32601 unknown
 // method, -32602 invalid params (ErrInvalid), -32001 not found (ErrNotFound),
 // -32002 not running (ErrNotRunning), -32003 limit (ErrLimit), -32004 closed
-// (ErrClosed), -32000 other.
+// (ErrClosed), -32005 not recorded (ErrNotRecorded), -32000 other.
+//
+// session.wait is answered asynchronously (it does not block the connection)
+// and is cancelled when the connection closes.
 //
 // # Access control
 //
 // On unix Listen creates the socket's directory 0700 and the socket 0600; the
 // socket's file mode is the access boundary. On Windows the API is still a
-// unix-domain socket (AF_UNIX), but file modes are not enforced there, so the
-// 0600/0700 modes are a no-op: the directory under the user's profile (the
-// per-user cache dir, see wire.DefaultSocketPath) and its NTFS ACLs are the
-// access boundary. Do not place the socket in a shared directory on Windows.
+// unix-domain socket (AF_UNIX), but file modes are not enforced there, so
+// Listen instead sets an ACL on the socket's parent directory (only when
+// Listen creates it; a pre-existing directory is never touched, since replacing
+// its ACL would rewrite every child's; by default under the user's profile, see
+// wire.DefaultSocketPath): a protected DACL (no inheritance from the parent)
+// with a single ACE granting full control to the current user's SID. Listen
+// fails if the ACL cannot be applied. Put the socket in a directory only you
+// can reach, or let Listen create it.
 // A stale socket file (AF_UNIX files persist after the listener closes) is
 // removed by Listen only if nothing answers on it.
 package api

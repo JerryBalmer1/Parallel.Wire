@@ -26,6 +26,7 @@ const (
 	CastFile   = "pty.cast"
 	StdoutFile = "stdout.log"
 	StderrFile = "stderr.log"
+	StdinFile  = "stdin.log"
 	EventsFile = "events.ndjson"
 	IdxSuffix  = ".idx"
 	IdxRecSize = 16
@@ -44,16 +45,25 @@ func openAppend(path string) (*os.File, error) {
 
 // Cast writes an asciicast v2 file. Safe for concurrent use.
 type Cast struct {
-	mu      sync.Mutex
-	f       *os.File
-	start   time.Time
-	last    float64
-	pending []byte // incomplete trailing UTF-8 sequence
-	closed  bool
+	mu       sync.Mutex
+	f        *os.File
+	start    time.Time
+	last     float64
+	pendingO []byte // incomplete trailing UTF-8 sequence of output
+	pendingI []byte // same for input
+	output   bool   // record "o" events
+	closed   bool
 }
 
-// NewCast creates the file and writes the header. env may be nil.
+// NewCast creates the file and writes the header. env may be nil. Output
+// events are recorded.
 func NewCast(path string, cols, rows int, env map[string]string, start time.Time) (*Cast, error) {
+	return NewCastOpts(path, cols, rows, env, start, true)
+}
+
+// NewCastOpts is NewCast with a switch for output events: with output false,
+// Output is a no-op (the cast then holds only "i" and "r" events).
+func NewCastOpts(path string, cols, rows int, env map[string]string, start time.Time, output bool) (*Cast, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return nil, err
@@ -76,7 +86,7 @@ func NewCast(path string, cols, rows int, env map[string]string, start time.Time
 		f.Close()
 		return nil, err
 	}
-	return &Cast{f: f, start: start}, nil
+	return &Cast{f: f, start: start, output: output}, nil
 }
 
 func (c *Cast) now() float64 {
@@ -95,18 +105,16 @@ func (c *Cast) line(kind string, data string) error {
 	return err
 }
 
-// Output records pty output. Incomplete trailing multibyte sequences are held
-// back until the next call (or Close) so every event is valid UTF-8.
-func (c *Cast) Output(p []byte) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// write records p as events of the given kind, holding back an incomplete
+// trailing multibyte sequence in *pending. c.mu must be held.
+func (c *Cast) write(kind string, pending *[]byte, p []byte) error {
 	if c.closed {
 		return os.ErrClosed
 	}
 	buf := p
-	if len(c.pending) > 0 {
-		buf = append(append([]byte(nil), c.pending...), p...)
-		c.pending = nil
+	if len(*pending) > 0 {
+		buf = append(append([]byte(nil), *pending...), p...)
+		*pending = nil
 	}
 	// Hold back an incomplete rune at the end (at most 3 bytes).
 	cut := len(buf)
@@ -120,13 +128,32 @@ func (c *Cast) Output(p []byte) error {
 		}
 	}
 	if cut < len(buf) {
-		c.pending = append([]byte(nil), buf[cut:]...)
+		*pending = append([]byte(nil), buf[cut:]...)
 		buf = buf[:cut]
 	}
 	if len(buf) == 0 {
 		return nil
 	}
-	return c.line("o", string(buf))
+	return c.line(kind, string(buf))
+}
+
+// Output records pty output ("o"). Incomplete trailing multibyte sequences are
+// held back until the next call (or Close) so every event is valid UTF-8. It
+// does nothing if the cast was created without output.
+func (c *Cast) Output(p []byte) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.output {
+		return nil
+	}
+	return c.write("o", &c.pendingO, p)
+}
+
+// Input records pty input ("i"), with the same UTF-8 handling as Output.
+func (c *Cast) Input(p []byte) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.write("i", &c.pendingI, p)
 }
 
 // Resize records a resize event.
@@ -148,9 +175,15 @@ func (c *Cast) Close() error {
 	}
 	c.closed = true
 	var err error
-	if len(c.pending) > 0 {
-		err = c.line("o", string(c.pending))
-		c.pending = nil
+	if len(c.pendingO) > 0 {
+		err = c.line("o", string(c.pendingO))
+		c.pendingO = nil
+	}
+	if len(c.pendingI) > 0 {
+		if lerr := c.line("i", string(c.pendingI)); err == nil {
+			err = lerr
+		}
+		c.pendingI = nil
 	}
 	if cerr := c.f.Close(); err == nil {
 		err = cerr

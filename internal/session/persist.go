@@ -15,6 +15,7 @@ import (
 	"github.com/jerrybalmer1/parallel.wire/internal/proto"
 	"github.com/jerrybalmer1/parallel.wire/internal/record"
 	"github.com/jerrybalmer1/parallel.wire/internal/screen"
+	"github.com/jerrybalmer1/parallel.wire/wire"
 )
 
 // MetaFile is the per-session Info JSON under <state>/sessions/<id>/.
@@ -78,6 +79,10 @@ func readMetaFile(dir string) (Info, error) {
 	}
 	if in.ID == "" || in.State == "" {
 		return Info{}, errors.New("meta.json: missing id or state")
+	}
+	if in.Record == nil { // written by an older daemon: the defaults applied
+		d := wire.DefaultRecorded()
+		in.Record = &d
 	}
 	return in, nil
 }
@@ -207,6 +212,14 @@ func (m *Manager) recoverSessions() {
 }
 
 func closeOut(dir string, in Info) error {
+	if in.Record != nil && !in.Record.Events {
+		// Events were never recorded for this session: do not create
+		// events.ndjson. meta.json is still rewritten as killed; the
+		// session.killed{daemon_restart} envelope is simply not persisted.
+		in.State = StateKilled
+		in.Ended = time.Now().UTC()
+		return writeMetaFile(dir, in)
+	}
 	path := filepath.Join(dir, record.EventsFile)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600) // no O_APPEND: Windows cannot truncate such a handle
 	if err != nil {
@@ -306,6 +319,5 @@ func snapshotFromCast(path string) (Snapshot, error) {
 			}
 		}
 	}
-	sn := scr.Snapshot()
-	return Snapshot{Cols: sn.Cols, Rows: sn.Rows, CursorX: sn.CursorX, CursorY: sn.CursorY, Lines: sn.Lines}, nil
+	return toSnapshot(scr.Snapshot()), nil
 }

@@ -226,6 +226,7 @@ func (c *conn) route(msg any) bool {
 			code := m.Code
 			s.exitCode = &code
 			s.signal = m.Signal
+			s.evalWaitersLocked()
 		}
 		s.mu.Unlock()
 		if bad {

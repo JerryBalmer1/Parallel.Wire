@@ -68,7 +68,19 @@ func startProc(ctx context.Context, name string, args ...string) (io.ReadWriteCl
 		outW.Close()
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, name, args...)
+	if err := ctx.Err(); err != nil {
+		inR.Close()
+		inW.Close()
+		outR.Close()
+		outW.Close()
+		errR.Close()
+		errW.Close()
+		return nil, err
+	}
+	// Not CommandContext: that SIGKILLs the shim at once, before it can kill its
+	// children. On cancellation the pipe is closed gracefully instead (stdin
+	// EOF -> the shim kills its children and exits; killed after closeGrace).
+	cmd := exec.Command(name, args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = inR, outW, errW
 	if err := cmd.Start(); err != nil {
 		inR.Close()
@@ -88,6 +100,13 @@ func startProc(ctx context.Context, name string, args ...string) (io.ReadWriteCl
 		defer close(p.errDone)
 		defer errR.Close()
 		_, _ = io.Copy(io.MultiWriter(os.Stderr, p.tail), errR)
+	}()
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = p.Close()
+		case <-p.done:
+		}
 	}()
 	go func() {
 		_ = cmd.Wait() // all stdio are *os.File: no copy goroutines, never blocks on pipes

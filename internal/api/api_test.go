@@ -28,6 +28,8 @@ type fakeSvc struct {
 	stream  chan session.StreamItem
 	events  chan session.Envelope
 	closed  chan struct{}
+
+	waitFn func(ctx context.Context, p session.WaitParams) (session.WaitResult, error)
 }
 
 func newFake() *fakeSvc {
@@ -81,6 +83,23 @@ func (f *fakeSvc) SubscribeStream(id, stream string) (*session.StreamSub, error)
 		return nil, session.ErrNotFound
 	}
 	return &session.StreamSub{C: f.stream, Close: func() { f.closed <- struct{}{} }}, nil
+}
+func (f *fakeSvc) SubscribeStreamSnapshot(id, stream string) (*session.StreamSub, *session.Snapshot, error) {
+	if stream != "pty" {
+		return nil, nil, fmt.Errorf("%w: snapshot needs a pty stream", session.ErrInvalid)
+	}
+	sub, err := f.SubscribeStream(id, stream)
+	if err != nil {
+		return nil, nil, err
+	}
+	snap := (&session.Snapshot{Cols: 2, Rows: 1, Lines: []string{"hi"}}).WithHash()
+	return sub, &snap, nil
+}
+func (f *fakeSvc) Wait(ctx context.Context, p session.WaitParams) (session.WaitResult, error) {
+	if f.waitFn != nil {
+		return f.waitFn(ctx, p)
+	}
+	return session.WaitResult{Matched: true, Condition: "text"}, nil
 }
 func (f *fakeSvc) SubscribeEvents(id string, fl session.EventFilter) (*session.EventSub, error) {
 	if id != "s1" {
@@ -449,4 +468,170 @@ func TestConcurrentCalls(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestWaitBasicAndErrors(t *testing.T) {
+	f, path, _ := setup(t)
+	f.waitFn = func(ctx context.Context, p session.WaitParams) (session.WaitResult, error) {
+		switch p.Session {
+		case "nr":
+			return session.WaitResult{}, fmt.Errorf("%w: no pty.cast", session.ErrNotRecorded)
+		case "bad":
+			return session.WaitResult{}, fmt.Errorf("%w: no condition", session.ErrInvalid)
+		}
+		snap := wire.Snapshot{Cols: 2, Rows: 1, Lines: []string{p.Text}}
+		return session.WaitResult{Matched: true, Condition: "text", Snapshot: &snap}, nil
+	}
+	c := dial(t, path)
+	ctx := context.Background()
+	r, err := c.Wait(ctx, wire.WaitParams{Session: "s1", Text: "ok", TimeoutMS: 1000})
+	if err != nil || !r.Matched || r.Condition != "text" || r.Snapshot == nil || r.Snapshot.Lines[0] != "ok" {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if _, err := c.Wait(ctx, wire.WaitParams{Session: "nr", Exited: true}); !errors.Is(err, wire.ErrNotRecorded) {
+		t.Fatalf("not recorded: %v", err)
+	}
+	var re *wire.RPCError
+	if _, err := c.Wait(ctx, wire.WaitParams{Session: "nr"}); !errors.As(err, &re) || re.Code != -32005 {
+		t.Fatalf("code %v", err)
+	}
+	if _, err := c.Wait(ctx, wire.WaitParams{Session: "bad"}); !errors.Is(err, wire.ErrInvalid) {
+		t.Fatalf("invalid: %v", err)
+	}
+	// malformed params are rejected synchronously
+	nc, br := rawConn(t, path)
+	fmt.Fprintf(nc, `{"jsonrpc":"2.0","id":3,"method":"session.wait","params":{"session":5}}`+"\n")
+	l, err := br.ReadBytes('\n')
+	if err != nil || !strings.Contains(string(l), "-32602") {
+		t.Fatalf("%q %v", l, err)
+	}
+}
+
+func TestWaitIsAsync(t *testing.T) {
+	f, path, _ := setup(t)
+	release := make(chan struct{})
+	started := make(chan struct{})
+	f.waitFn = func(ctx context.Context, p session.WaitParams) (session.WaitResult, error) {
+		close(started)
+		select {
+		case <-release:
+			return session.WaitResult{TimedOut: true}, nil
+		case <-ctx.Done():
+			return session.WaitResult{}, ctx.Err()
+		}
+	}
+	c := dial(t, path)
+	res := make(chan error, 1)
+	go func() {
+		r, err := c.Wait(context.Background(), wire.WaitParams{Session: "s1", Text: "x"})
+		if err == nil && !r.TimedOut {
+			err = errors.New("want timed_out")
+		}
+		res <- err
+	}()
+	<-started
+	// another request on the same connection is served while the wait is pending
+	if _, err := c.Get(context.Background(), "s1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Resize(context.Background(), "s1", 10, 5); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-res:
+		t.Fatalf("wait returned early: %v", err)
+	default:
+	}
+	close(release)
+	select {
+	case err := <-res:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait did not complete")
+	}
+}
+
+func TestWaitCancelledOnDisconnect(t *testing.T) {
+	f, path, _ := setup(t)
+	started := make(chan struct{})
+	cancelled := make(chan error, 1)
+	f.waitFn = func(ctx context.Context, p session.WaitParams) (session.WaitResult, error) {
+		close(started)
+		<-ctx.Done()
+		cancelled <- ctx.Err()
+		return session.WaitResult{}, ctx.Err()
+	}
+	nc, _ := rawConn(t, path)
+	fmt.Fprintf(nc, `{"jsonrpc":"2.0","id":1,"method":"session.wait","params":{"session":"s1","text":"x"}}`+"\n")
+	<-started
+	nc.Close()
+	select {
+	case err := <-cancelled:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait not cancelled when the connection closed")
+	}
+}
+
+func TestSnapshotSubscribeResponseBeforeData(t *testing.T) {
+	f, path, _ := setup(t)
+	nc, br := rawConn(t, path)
+	fmt.Fprintf(nc, `{"jsonrpc":"2.0","id":1,"method":"stream.subscribe","params":{"session":"s1","stream":"pty","snapshot":true}}`+"\n")
+	// data is available the instant the subscription exists
+	go func() { f.stream <- session.StreamItem{Data: []byte("live")} }()
+	l, err := br.ReadBytes('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r wire.Response
+	if err := json.Unmarshal(l, &r); err != nil || r.Error != nil {
+		t.Fatalf("%q %v", l, err)
+	}
+	var sr wire.SubResult
+	if err := json.Unmarshal(r.Result, &sr); err != nil || sr.Subscription == 0 || sr.Snapshot == nil || sr.Snapshot.Lines[0] != "hi" || sr.Snapshot.Hash == "" {
+		t.Fatalf("%s %v", r.Result, err)
+	}
+	l, err = br.ReadBytes('\n')
+	if err != nil || !strings.Contains(string(l), `"stream.data"`) {
+		t.Fatalf("%q %v", l, err)
+	}
+}
+
+func TestSnapshotSubscribeViaClient(t *testing.T) {
+	f, path, _ := setup(t)
+	c := dial(t, path)
+	ctx := context.Background()
+	sub, err := c.SubscribeStream(ctx, "s1", "pty", wire.StreamOptions{Snapshot: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sub.Snapshot == nil || sub.Snapshot.Lines[0] != "hi" {
+		t.Fatalf("%+v", sub.Snapshot)
+	}
+	f.stream <- session.StreamItem{Data: []byte("x")}
+	if it := <-sub.C; string(it.Data) != "x" {
+		t.Fatalf("%v", it)
+	}
+	sub.Close()
+	// without the option there is no snapshot
+	sub2, err := c.SubscribeStream(ctx, "s1", "pty")
+	if err != nil || sub2.Snapshot != nil {
+		t.Fatalf("%v %+v", err, sub2)
+	}
+	sub2.Close()
+	// snapshot on a non-pty stream is invalid
+	if _, err := c.SubscribeStream(ctx, "s1", "stdout", wire.StreamOptions{Snapshot: true}); !errors.Is(err, wire.ErrInvalid) {
+		t.Fatalf("want invalid, got %v", err)
+	}
+}
+
+func TestNotRecordedMapping(t *testing.T) {
+	err := toRPCError(fmt.Errorf("%w: events not recorded", session.ErrNotRecorded))
+	if err.Code != -32005 || !errors.Is(err, wire.ErrNotRecorded) {
+		t.Fatalf("%+v", err)
+	}
 }

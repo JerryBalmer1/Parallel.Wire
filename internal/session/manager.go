@@ -20,6 +20,7 @@ import (
 	"github.com/jerrybalmer1/parallel.wire/internal/proto"
 	"github.com/jerrybalmer1/parallel.wire/internal/record"
 	"github.com/jerrybalmer1/parallel.wire/internal/transport"
+	"github.com/jerrybalmer1/parallel.wire/wire"
 )
 
 // Options configures a Manager.
@@ -34,6 +35,9 @@ type Options struct {
 	ExitDrain     time.Duration // default 5s; IDLE timeout for streams still open after the shim reported exited
 	MaxFinished   int           // finished sessions kept in memory; 0 = default 256, <0 = unlimited
 	FinishedTTL   time.Duration // finished sessions kept in memory; 0 = default 10m, <0 = unlimited
+	// Record are the daemon-wide recording defaults; nil fields mean the
+	// built-in defaults (output true, input false, events true).
+	Record wire.RecordOptions
 }
 
 // Manager implements Service on top of one lazily started shim connection.
@@ -48,6 +52,7 @@ type Manager struct {
 	// timeouts (overridable in tests)
 	helloTimeout time.Duration
 	spawnTimeout time.Duration
+	startTimeout time.Duration // paused session never started; default pausedStartTimeout
 
 	connMu sync.Mutex // serializes connection start
 	cmu    sync.Mutex // guards conn and closed
@@ -104,7 +109,7 @@ func NewManager(o Options) (*Manager, error) {
 		return nil, err
 	}
 	m := &Manager{o: o, log: o.Logger, helloTimeout: 10 * time.Second,
-		spawnTimeout: 10 * time.Second, sessions: map[string]*sess{}, daemonLog: dl}
+		spawnTimeout: 10 * time.Second, startTimeout: pausedStartTimeout, sessions: map[string]*sess{}, daemonLog: dl}
 	m.recoverSessions()
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	return m, nil
@@ -317,11 +322,11 @@ func (m *Manager) Create(ctx context.Context, p CreateParams) (Info, error) {
 	if p.Paused {
 		s.mu.Lock()
 		s.paused = true
-		s.pauseTimer = time.AfterFunc(pausedStartTimeout, func() {
+		s.pauseTimer = time.AfterFunc(m.startTimeout, func() {
 			if s.claimStart() {
 				c.send(&proto.Signal{ID: s.id, Sig: "KILL"})
 				c.noteForced(s.id)
-				s.failAs(KillTimeout, "paused session was not started")
+				s.failAs(KillStartTimeout, "paused session was not started")
 			}
 		})
 		s.mu.Unlock()
@@ -509,7 +514,21 @@ func (m *Manager) Snapshot(id string) (Snapshot, error) {
 	if in.Kind != proto.KindPTY {
 		return Snapshot{}, fmt.Errorf("%w: snapshot needs a pty session", ErrInvalid)
 	}
-	return snapshotFromCast(filepath.Join(record.SessionDir(m.o.StateDir, id), record.CastFile))
+	return m.snapshotOnDisk(in)
+}
+
+// SubscribeStreamSnapshot implements Service.
+func (m *Manager) SubscribeStreamSnapshot(id, stream string) (*StreamSub, *Snapshot, error) {
+	s, err := m.lookup(id)
+	if err != nil {
+		return nil, nil, err
+	}
+	return s.subscribeStreamSnapshot(stream)
+}
+
+// defaultRecord is the daemon-wide recording default.
+func (m *Manager) defaultRecord() wire.Recorded {
+	return m.o.Record.Resolve(wire.DefaultRecorded())
 }
 
 // SubscribeStream implements Service.
@@ -537,7 +556,11 @@ func (m *Manager) SubscribeEvents(id string, f EventFilter) (*EventSub, error) {
 		if e1 != nil && e2 != nil {
 			return nil, err
 		}
-		s = &sess{m: m, id: id, dir: dir, done: true,
+		rec := wire.DefaultRecorded()
+		if in, err := readMetaFile(dir); err == nil && in.Record != nil {
+			rec = *in.Record
+		}
+		s = &sess{m: m, id: id, dir: dir, done: true, rec: rec,
 			evSubs: map[*evSub]struct{}{}, strSubs: map[string]map[*strSub]struct{}{}}
 		return s.subscribeEvents(f)
 	}

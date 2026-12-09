@@ -1,0 +1,92 @@
+package transport
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os/exec"
+	"strings"
+	"time"
+
+	"github.com/jerrybalmer1/parallel.wire/internal/proto"
+	"github.com/jerrybalmer1/parallel.wire/wire"
+)
+
+type containerT struct {
+	container, wirePath, runtime string
+}
+
+// preflightTimeout bounds the `<rt> exec <ctr> <wire> version --json` check.
+const preflightTimeout = 15 * time.Second
+
+// NewContainer returns a Transport that runs `<runtime> exec -i <container>
+// <wirePath> shim` (never -t: the pipe must be 8-bit clean). runtime == ""
+// detects podman, then docker; otherwise it is a name or a path. wirePath == ""
+// means "/wire". Start first runs `<runtime> exec <container> <wirePath>
+// version --json` so a missing runtime, container or shim, an outdated wire
+// binary, or a protocol version mismatch surfaces as a clear error that
+// includes the runtime's own stderr.
+func NewContainer(container, wirePath, runtime string) Transport {
+	if wirePath == "" {
+		wirePath = "/wire"
+	}
+	return &containerT{container: container, wirePath: wirePath, runtime: runtime}
+}
+
+func (p *containerT) Start(ctx context.Context) (io.ReadWriteCloser, error) {
+	rt := p.runtime
+	if rt == "" {
+		var lastErr error
+		for _, c := range []string{"podman", "docker"} {
+			path, err := exec.LookPath(c)
+			if err == nil {
+				rt = path
+				break
+			}
+			lastErr = err
+		}
+		if rt == "" {
+			return nil, fmt.Errorf("transport: no container runtime found (tried podman, then docker, in PATH): %v", lastErr)
+		}
+	} else if path, err := exec.LookPath(rt); err != nil {
+		return nil, fmt.Errorf("transport: container runtime %q not found (explicit runtime; tried it as a name in PATH and as a path): %v", rt, err)
+	} else {
+		rt = path
+	}
+
+	pctx, cancel := context.WithTimeout(ctx, preflightTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(pctx, rt, "exec", p.container, p.wirePath, "version", "--json")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		text := capTail(stderr.String() + stdout.String())
+		if pctx.Err() != nil && ctx.Err() == nil {
+			text = "preflight timed out after " + preflightTimeout.String() + "; " + text
+		}
+		return nil, fmt.Errorf("transport %s: cannot start shim in container %q (%s): %s (%v)",
+			p.runtime0(rt), p.container, p.wirePath, text, err)
+	}
+	var vi wire.VersionInfo
+	dec := json.NewDecoder(bytes.NewReader(stdout.Bytes()))
+	if err := dec.Decode(&vi); err != nil || strings.TrimSpace(stdout.String()) == "" {
+		return nil, fmt.Errorf("transport %s: the wire binary %s in container %q is too old or not a wire binary: `version --json` did not print JSON (output %q); rebuild/copy a current wire into the container",
+			p.runtime0(rt), p.wirePath, p.container, capTail(stdout.String()))
+	}
+	if vi.ProtoVersion != proto.Version {
+		return nil, fmt.Errorf("transport %s: protocol version mismatch: the wire binary %s in container %q speaks proto version %d (wire %s, %s/%s), this daemon speaks %d",
+			p.runtime0(rt), p.wirePath, p.container, vi.ProtoVersion, vi.Version, vi.OS, vi.Arch, proto.Version)
+	}
+	return startProc(ctx, rt, "exec", "-i", p.container, p.wirePath, "shim")
+}
+
+// runtime0 is the runtime name for messages: the user's value if given, else
+// the detected binary path.
+func (p *containerT) runtime0(rt string) string {
+	if p.runtime != "" {
+		return p.runtime
+	}
+	return rt
+}

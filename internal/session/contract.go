@@ -41,17 +41,22 @@ const (
 	KillProtocolViolation = wire.KillProtocolViolation
 	KillDaemonRestart     = wire.KillDaemonRestart
 	KillSpawnFailed       = wire.KillSpawnFailed
+	KillStartTimeout      = wire.KillStartTimeout
 )
 
 // Shared types (aliases of the public wire package).
 type (
-	CreateParams = wire.CreateParams
-	Info         = wire.Info
-	Envelope     = wire.Envelope
-	EventFilter  = wire.EventFilter
-	StreamItem   = wire.StreamItem
-	Snapshot     = wire.Snapshot
-	ListOptions  = wire.ListOptions
+	CreateParams  = wire.CreateParams
+	Info          = wire.Info
+	Envelope      = wire.Envelope
+	EventFilter   = wire.EventFilter
+	StreamItem    = wire.StreamItem
+	Snapshot      = wire.Snapshot
+	ListOptions   = wire.ListOptions
+	RecordOptions = wire.RecordOptions
+	Recorded      = wire.Recorded
+	WaitParams    = wire.WaitParams
+	WaitResult    = wire.WaitResult
 )
 
 // StreamSub is a live byte-stream subscription. C is closed when the stream
@@ -87,6 +92,15 @@ type Service interface {
 	Snapshot(id string) (Snapshot, error)
 	// SubscribeStream: stream is pty|stdout|stderr (output side only).
 	SubscribeStream(id, stream string) (*StreamSub, error)
+	// SubscribeStreamSnapshot is SubscribeStream for a pty session that also
+	// returns the current screen. Snapshot and subscription are taken
+	// atomically (under the session lock): the stream continues exactly after
+	// the snapshot, no gap, no duplicate. Snapshot.Hash is set.
+	SubscribeStreamSnapshot(id, stream string) (*StreamSub, *Snapshot, error)
+	// Wait blocks until a condition of p holds, the session ends or the
+	// timeout elapses (or ctx is done: then it returns ctx.Err()). It is
+	// event-driven (evaluated when the screen changes), never polls.
+	Wait(ctx context.Context, p WaitParams) (WaitResult, error)
 	SubscribeEvents(id string, f EventFilter) (*EventSub, error)
 	Close() error
 }

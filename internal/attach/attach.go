@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -98,7 +99,17 @@ func Run(ctx context.Context, c *wire.Client, sessionID string, opts Options) er
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	sub, err := c.SubscribeStream(ctx, sessionID, "pty")
+	// Apply the terminal's size first so the snapshot is taken at the right
+	// size, then subscribe with a snapshot: the live stream continues exactly
+	// after it (no gap, no duplicate).
+	var lc, lr int
+	if cols, rows, err := tm.Size(); err == nil && cols > 0 && rows > 0 {
+		if err := c.Resize(ctx, sessionID, cols, rows); err != nil {
+			return err
+		}
+		lc, lr = cols, rows
+	}
+	sub, err := c.SubscribeStream(ctx, sessionID, "pty", wire.StreamOptions{Snapshot: true})
 	if err != nil {
 		return err
 	}
@@ -115,9 +126,8 @@ func Run(ctx context.Context, c *wire.Client, sessionID string, opts Options) er
 	errc := make(chan error, 2)
 	detach := make(chan struct{}, 1)
 
-	// Initial size + polling resize.
+	// Polling resize.
 	go func() {
-		var lc, lr int
 		tk := time.NewTicker(opts.PollInterval)
 		defer tk.Stop()
 		for {
@@ -168,6 +178,12 @@ func Run(ctx context.Context, c *wire.Client, sessionID string, opts Options) er
 		}
 	}()
 
+	if rp := Repaint(sub.Snapshot); len(rp) > 0 {
+		if _, err := opts.Stdout.Write(rp); err != nil {
+			return err
+		}
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -195,4 +211,41 @@ func Run(ctx context.Context, c *wire.Client, sessionID string, opts Options) er
 			}
 		}
 	}
+}
+
+// Repaint renders the escape sequence that redraws a snapshot on a terminal
+// of the snapshot's size: clear screen and home (ESC[2J ESC[H), the snapshot's
+// rows separated by CRLF (no newline after the last one, so the screen does not
+// scroll), then the cursor position ESC[<y+1>;<x+1>H. Control characters in
+// the lines are dropped. A nil snapshot yields nil.
+func Repaint(s *wire.Snapshot) []byte {
+	if s == nil {
+		return nil
+	}
+	n := len(s.Lines)
+	if s.Rows > 0 && s.Rows < n {
+		n = s.Rows
+	}
+	var b bytes.Buffer
+	b.WriteString("\x1b[2J\x1b[H")
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			b.WriteString("\r\n")
+		}
+		b.WriteString(strings.Map(func(r rune) rune {
+			if r < 0x20 || (r >= 0x7f && r < 0xa0) {
+				return -1
+			}
+			return r
+		}, s.Lines[i]))
+	}
+	x, y := s.CursorX, s.CursorY
+	if x < 0 {
+		x = 0
+	}
+	if y < 0 {
+		y = 0
+	}
+	fmt.Fprintf(&b, "\x1b[%d;%dH", y+1, x+1)
+	return b.Bytes()
 }

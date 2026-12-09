@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/jerrybalmer1/parallel.wire/internal/proto"
 	"github.com/jerrybalmer1/parallel.wire/internal/record"
 	"github.com/jerrybalmer1/parallel.wire/internal/screen"
+	"github.com/jerrybalmer1/parallel.wire/wire"
 )
 
 var eventTypeRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
@@ -66,6 +68,9 @@ type sess struct {
 	doneCh        chan struct{}
 	readersWG     sync.WaitGroup
 	runningStream bool
+
+	rec     wire.Recorded // what is recorded for this session (resolved at create)
+	waiters []*waiter     // pending session.wait calls (guarded by mu)
 }
 
 func newSess(m *Manager, c *conn, id string, p CreateParams) *sess {
@@ -76,6 +81,7 @@ func newSess(m *Manager, c *conn, id string, p CreateParams) *sess {
 		cols:        p.Cols,
 		rows:        p.Rows,
 		started:     time.Now().UTC(),
+		rec:         p.Record.Resolve(m.defaultRecord()),
 		streamEnded: map[string]bool{},
 		logs:        map[string]*record.StreamLog{},
 		evSubs:      map[*evSub]struct{}{},
@@ -95,22 +101,37 @@ func (s *sess) openRecordings() error {
 		return err
 	}
 	var err error
-	if s.evlog, err = record.NewEventLog(filepath.Join(s.dir, record.EventsFile)); err != nil {
-		return err
+	if s.rec.Events {
+		if s.evlog, err = record.NewEventLog(filepath.Join(s.dir, record.EventsFile)); err != nil {
+			return err
+		}
 	}
 	if s.kind == proto.KindPTY {
-		if s.cast, err = record.NewCast(filepath.Join(s.dir, record.CastFile), s.cols, s.rows, nil, s.started); err != nil {
-			return err
+		// The screen model is always fed (snapshots and waits work without
+		// recording); the cast exists when output or input is recorded.
+		if s.rec.Output || s.rec.Input {
+			if s.cast, err = record.NewCastOpts(filepath.Join(s.dir, record.CastFile), s.cols, s.rows, nil, s.started, s.rec.Output); err != nil {
+				return err
+			}
 		}
 		s.scr = screen.New(s.cols, s.rows)
 		return nil
 	}
-	for _, n := range []string{proto.StreamStdout, proto.StreamStderr} {
-		l, err := record.NewStreamLog(filepath.Join(s.dir, n+".log"))
+	if s.rec.Output {
+		for _, n := range []string{proto.StreamStdout, proto.StreamStderr} {
+			l, err := record.NewStreamLog(filepath.Join(s.dir, n+".log"))
+			if err != nil {
+				return err
+			}
+			s.logs[n] = l
+		}
+	}
+	if s.rec.Input {
+		l, err := record.NewStreamLog(filepath.Join(s.dir, record.StdinFile))
 		if err != nil {
 			return err
 		}
-		s.logs[n] = l
+		s.logs[proto.StreamStdin] = l
 	}
 	return nil
 }
@@ -258,6 +279,7 @@ func (s *sess) onData(name string, p []byte) {
 		}
 		if s.scr != nil {
 			s.scr.Write(p)
+			s.evalWaitersLocked()
 		}
 	} else if l := s.logs[name]; l != nil {
 		if _, err := l.Write(p); err != nil {
@@ -351,6 +373,7 @@ func (s *sess) abort(reason, detail string) {
 		}
 		s.emitLocked(OriginDaemon, EvSessionKilled, "", d)
 	}
+	s.evalWaitersLocked()
 	s.mu.Unlock()
 	s.forceClose()
 	s.abortOnce.Do(func() { close(s.abortCh) })
@@ -413,6 +436,7 @@ func (s *sess) finalize() {
 	if s.killTimer != nil {
 		s.killTimer.Stop()
 	}
+	s.evalWaitersLocked() // resolves every remaining waiter: the session is over
 	if s.cast != nil {
 		s.cast.Close()
 	}
@@ -467,6 +491,8 @@ func (s *sess) info() Info {
 	defer s.mu.Unlock()
 	i := Info{ID: s.id, Kind: s.kind, Argv: append([]string(nil), s.argv...), Transport: s.m.o.TransportName,
 		State: s.state, Signal: s.signal, Cols: s.cols, Rows: s.rows, Started: s.started, Ended: s.ended}
+	rec := s.rec
+	i.Record = &rec
 	if s.exitCode != nil {
 		c := *s.exitCode
 		i.ExitCode = &c
@@ -523,12 +549,31 @@ func (s *sess) input(data []byte) error {
 		}
 		st.SetWriteDeadline(time.Now().Add(writeTimeout))
 		n, err := st.Write(chunk)
+		s.recordInput(chunk[:n]) // exactly the bytes that were written
 		if err != nil {
 			return fmt.Errorf("%w: %v", ErrNotRunning, err)
 		}
 		data = data[n:]
 	}
 	return nil
+}
+
+// recordInput writes written input bytes to the recording (input option on).
+func (s *sess) recordInput(p []byte) {
+	if len(p) == 0 || !s.rec.Input {
+		return
+	}
+	if s.kind == proto.KindPTY {
+		if s.cast != nil {
+			if err := s.cast.Input(p); err != nil && !errors.Is(err, os.ErrClosed) {
+				s.m.log.Warn("cast input write failed", "session", s.id, "err", err)
+			}
+		}
+	} else if l := s.logs[proto.StreamStdin]; l != nil {
+		if _, err := l.Write(p); err != nil && !errors.Is(err, os.ErrClosed) {
+			s.m.log.Warn("stdin log write failed", "session", s.id, "err", err)
+		}
+	}
 }
 
 func (s *sess) closeStdin() error {
@@ -548,9 +593,14 @@ func (s *sess) closeStdin() error {
 	st := s.streams[proto.StreamStdin]
 	s.mu.Unlock()
 	if st != nil {
+		// The stream FIN is ordered after the data already written, so the shim
+		// closes the child's stdin only after delivering every byte. A control
+		// message could overtake that data and lose the tail, so it is sent only
+		// when there is no stream yet (paused session).
 		s.inMu.Lock()
 		st.Close()
 		s.inMu.Unlock()
+		return nil
 	}
 	return s.c.send(&proto.CloseStdin{ID: s.id})
 }
@@ -577,8 +627,13 @@ func (s *sess) resize(cols, rows int) error {
 		return nil
 	}
 	s.cols, s.rows = cols, rows
-	s.scr.Resize(cols, rows)
-	s.cast.Resize(cols, rows)
+	if s.scr != nil {
+		s.scr.Resize(cols, rows)
+	}
+	if s.cast != nil {
+		s.cast.Resize(cols, rows)
+	}
+	s.evalWaitersLocked()
 	return nil
 }
 
@@ -593,8 +648,7 @@ func (s *sess) snapshot() (Snapshot, error) {
 	if s.scr == nil {
 		return Snapshot{}, errScreenGone
 	}
-	sn := s.scr.Snapshot()
-	return Snapshot{Cols: sn.Cols, Rows: sn.Rows, CursorX: sn.CursorX, CursorY: sn.CursorY, Lines: sn.Lines}, nil
+	return toSnapshot(s.scr.Snapshot()), nil
 }
 
 // release frees the screen model of an evicted (finished) session.
@@ -624,6 +678,46 @@ func (s *sess) emitStarted() {
 	s.mu.Unlock()
 }
 
+// toSnapshot converts a screen snapshot to the public one, hash included.
+func toSnapshot(sn screen.Snapshot) Snapshot {
+	return Snapshot{Cols: sn.Cols, Rows: sn.Rows, CursorX: sn.CursorX, CursorY: sn.CursorY, Lines: sn.Lines}.WithHash()
+}
+
+// subscribeStreamSnapshot takes the screen snapshot and registers the pty
+// subscriber under one hold of s.mu. onData feeds the screen and fans out under
+// the same lock, so the stream continues exactly after the snapshot.
+func (s *sess) subscribeStreamSnapshot(stream string) (*StreamSub, *Snapshot, error) {
+	if s.kind != proto.KindPTY || stream != proto.StreamPTY {
+		return nil, nil, fmt.Errorf("%w: snapshot subscribe needs stream %q of a pty session", ErrInvalid, proto.StreamPTY)
+	}
+	sub := &strSub{q: newSubq(s.m.o.SubBuffer, streamMarker, streamWeight)}
+	s.mu.Lock()
+	var sn *Snapshot
+	if s.scr != nil {
+		v := toSnapshot(s.scr.Snapshot())
+		sn = &v
+	}
+	if s.done || s.streamEnded[stream] {
+		sub.q.close()
+	} else {
+		if s.strSubs[stream] == nil {
+			s.strSubs[stream] = map[*strSub]struct{}{}
+		}
+		s.strSubs[stream][sub] = struct{}{}
+	}
+	s.mu.Unlock()
+	return s.newStreamSub(stream, sub), sn, nil
+}
+
+func (s *sess) newStreamSub(stream string, sub *strSub) *StreamSub {
+	return &StreamSub{C: sub.q.ch, Close: func() {
+		s.mu.Lock()
+		delete(s.strSubs[stream], sub)
+		sub.q.close()
+		s.mu.Unlock()
+	}}
+}
+
 func (s *sess) subscribeStream(stream string) (*StreamSub, error) {
 	if stream != proto.StreamPTY && stream != proto.StreamStdout && stream != proto.StreamStderr {
 		return nil, fmt.Errorf("%w: stream %q", ErrInvalid, stream)
@@ -642,12 +736,7 @@ func (s *sess) subscribeStream(stream string) (*StreamSub, error) {
 		s.strSubs[stream][sub] = struct{}{}
 	}
 	s.mu.Unlock()
-	return &StreamSub{C: sub.q.ch, Close: func() {
-		s.mu.Lock()
-		delete(s.strSubs[stream], sub)
-		sub.q.close()
-		s.mu.Unlock()
-	}}, nil
+	return s.newStreamSub(stream, sub), nil
 }
 
 func (s *sess) subscribeEvents(f EventFilter) (*EventSub, error) {
@@ -656,6 +745,10 @@ func (s *sess) subscribeEvents(f EventFilter) (*EventSub, error) {
 	s.mu.Lock()
 	var replay []Envelope
 	if f.FromSeq >= 1 {
+		if !s.rec.Events {
+			s.mu.Unlock()
+			return nil, fmt.Errorf("%w: events were not recorded for session %q", ErrNotRecorded, s.id)
+		}
 		lines, err := record.Replay(filepath.Join(s.dir, record.EventsFile), f.FromSeq)
 		if err != nil {
 			s.mu.Unlock()

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -38,6 +39,10 @@ func runEvents(args []string) int {
 	defer c.Close()
 	err = streamEvents(ctx, c, fs.Arg(0), wire.EventFilter{FromSeq: *from, Stream: *stream, Type: *typ}, os.Stdout)
 	if err != nil {
+		if errors.Is(err, wire.ErrNotRecorded) {
+			fmt.Fprintf(os.Stderr, "wire events: cannot replay events of session %s: they were not recorded (session created with events recording off): %v\n", fs.Arg(0), err)
+			return 1
+		}
 		fmt.Fprintln(os.Stderr, "wire events:", err)
 		return 1
 	}

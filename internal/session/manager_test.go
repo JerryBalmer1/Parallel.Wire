@@ -306,12 +306,9 @@ func TestSlowSubscriberDoesNotBlock(t *testing.T) {
 func TestInputAndCloseStdin(t *testing.T) {
 	scripts := map[string]childScript{
 		"cat": func(c *fakeChild) {
+			// close_stdin is delivered as the stdin stream's EOF (no control message
+			// once the stream exists: it could overtake the data).
 			io.Copy(&stdoutWriter{c}, c.stream("stdin"))
-			select {
-			case <-c.closeIn:
-			case <-time.After(2 * time.Second):
-				c.out("stderr", []byte("no close_stdin"))
-			}
 			c.finish(0, "")
 		},
 	}
@@ -339,7 +336,7 @@ func TestInputAndCloseStdin(t *testing.T) {
 	}
 	waitDone(t, m, info.ID)
 	if readFile(t, filepath.Join(sessDir(m, info.ID), "stderr.log")) != "" {
-		t.Fatal("close_stdin control not delivered")
+		t.Fatal("unexpected stderr")
 	}
 	if err := m.Input(info.ID, []byte("x")); !errors.Is(err, ErrNotRunning) {
 		t.Fatal(err)

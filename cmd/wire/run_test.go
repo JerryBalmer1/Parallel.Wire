@@ -87,7 +87,7 @@ func (f *runFake) end(e wire.Envelope) {
 	}
 }
 
-func startFake(t *testing.T, f *runFake) *wire.Client {
+func startFake(t *testing.T, f session.Service) *wire.Client {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "rt")
 	if err != nil {
@@ -276,7 +276,7 @@ func TestLocalTransportProblem(t *testing.T) {
 	}
 	for _, g := range []string{"windows", "darwin"} {
 		m := localTransportProblem(g)
-		if !strings.Contains(m, "requires a linux host") || !strings.Contains(m, "--transport podman --container NAME") {
+		if !strings.Contains(m, "requires a linux host") || !strings.Contains(m, "--transport container --container NAME") {
 			t.Fatalf("%s: %q", g, m)
 		}
 	}

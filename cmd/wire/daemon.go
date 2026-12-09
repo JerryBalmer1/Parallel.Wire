@@ -34,10 +34,13 @@ func runDaemon(args []string) int {
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	stateDir := fs.String("state-dir", "", "state directory (default $XDG_STATE_HOME/wire, else <user cache dir>/wire/state)")
 	socket := fs.String("socket", "", "API socket path (default $XDG_RUNTIME_DIR/wire/wire.sock, else <user cache dir>/wire/wire.sock)")
-	tname := fs.String("transport", "local", "transport: local|podman")
-	container := fs.String("container", "", "podman transport: container name")
-	wirePath := fs.String("wire-path", "/wire", "podman transport: path of the wire binary inside the container")
-	rtName := fs.String("runtime", "", "podman transport: podman|docker (default: detect)")
+	tname := fs.String("transport", "local", "transport: local|container|podman|docker (podman and docker select the container transport with that runtime)")
+	container := fs.String("container", "", "container transport: container name")
+	wirePath := fs.String("wire-path", "/wire", "container transport: path of the wire binary inside the container")
+	rtName := fs.String("runtime", "", "container transport: podman|docker or a path (default: detect podman, then docker)")
+	recOut := fs.Bool("record-output", true, "record session output (pty.cast / stdout.log, stderr.log) unless a session says otherwise")
+	recIn := fs.Bool("record-input", false, "record session input (pty.cast input records / stdin.log) unless a session says otherwise")
+	recEv := fs.Bool("record-events", true, "record session events (events.ndjson) unless a session says otherwise")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -51,32 +54,35 @@ func runDaemon(args []string) int {
 	if *socket == "" {
 		*socket = wire.DefaultSocketPath()
 	}
+	kind, rt, terr := resolveTransport(*tname, *rtName)
+	if terr != nil {
+		fmt.Fprintln(os.Stderr, "wire daemon:", terr)
+		return 2
+	}
 	var tr transport.Transport
-	switch *tname {
+	switch kind {
 	case "local":
 		if msg := localTransportProblem(runtime.GOOS); msg != "" {
 			fmt.Fprintln(os.Stderr, msg)
 			return 2
 		}
 		tr = transport.NewLocal("")
-	case "podman":
+	case "container":
 		if *container == "" {
-			fmt.Fprintln(os.Stderr, "wire daemon: --transport podman requires --container")
+			fmt.Fprintf(os.Stderr, "wire daemon: --transport %s requires --container\n", *tname)
 			return 2
 		}
-		tr = transport.NewPodman(*container, *wirePath, *rtName)
-	default:
-		fmt.Fprintf(os.Stderr, "wire daemon: unknown transport %q\n", *tname)
-		return 2
+		tr = transport.NewContainer(*container, *wirePath, rt)
 	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	mgr, err := session.NewManager(session.Options{StateDir: *stateDir, Transport: tr, TransportName: *tname, Logger: logger})
+	mgr, err := session.NewManager(session.Options{StateDir: *stateDir, Transport: tr, TransportName: kind, Logger: logger,
+		Record: wire.RecordOptions{Output: wire.Bool(*recOut), Input: wire.Bool(*recIn), Events: wire.Bool(*recEv)}})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "wire daemon:", err)
 		return 1
 	}
-	ln, err := api.Listen(*socket)
+	ln, created, err := api.ListenDir(*socket)
 	if err != nil {
 		mgr.Close()
 		fmt.Fprintln(os.Stderr, "wire daemon:", err)
@@ -86,7 +92,11 @@ func runDaemon(args []string) int {
 	defer stop()
 
 	fmt.Printf("wire daemon: socket %s\n", *socket)
-	logger.Info("daemon started", "socket", *socket, "state_dir", *stateDir, "transport", *tname)
+	if !created {
+		logger.Warn("socket directory was not created by the daemon; its access control was left as found",
+			"dir", filepath.Dir(*socket))
+	}
+	logger.Info("daemon started", "socket", *socket, "state_dir", *stateDir, "transport", kind)
 	srv := api.NewServer(mgr, logger)
 	serr := srv.Serve(ctx, ln)
 	logger.Info("shutting down")
@@ -109,5 +119,24 @@ func localTransportProblem(goos string) string {
 		return ""
 	}
 	return "wire daemon: --transport local requires a linux host (the shim is linux-only); " +
-		"use --transport podman --container NAME [--runtime podman|docker]"
+		"use --transport container --container NAME [--runtime podman|docker]"
+}
+
+// resolveTransport maps the --transport and --runtime flags to the transport
+// kind ("local" or "container") and the container runtime ("" = detect).
+// "podman" and "docker" are aliases for the container transport with that
+// runtime; an explicit --runtime that differs from the alias is an error.
+func resolveTransport(name, runtimeFlag string) (kind, rt string, err error) {
+	switch name {
+	case "local":
+		return "local", runtimeFlag, nil
+	case "container":
+		return "container", runtimeFlag, nil
+	case "podman", "docker":
+		if runtimeFlag != "" && runtimeFlag != name {
+			return "", "", fmt.Errorf("--transport %s conflicts with --runtime %s", name, runtimeFlag)
+		}
+		return "container", name, nil
+	}
+	return "", "", fmt.Errorf("unknown transport %q (want local|container|podman|docker)", name)
 }

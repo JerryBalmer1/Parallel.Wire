@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -21,6 +22,8 @@ type fakeSvc struct {
 	input   []byte
 	resizes [][2]int
 	stream  chan session.StreamItem
+	snap    *session.Snapshot
+	order   []string // "resize" / "subscribe" in call order
 }
 
 func (f *fakeSvc) Create(context.Context, session.CreateParams) (session.Info, error) {
@@ -41,11 +44,25 @@ func (f *fakeSvc) Input(_ string, d []byte) error {
 func (f *fakeSvc) Resize(_ string, c, r int) error {
 	f.mu.Lock()
 	f.resizes = append(f.resizes, [2]int{c, r})
+	f.order = append(f.order, "resize")
 	f.mu.Unlock()
 	return nil
 }
 func (f *fakeSvc) SubscribeStream(string, string) (*session.StreamSub, error) {
 	return &session.StreamSub{C: f.stream, Close: func() {}}, nil
+}
+func (f *fakeSvc) SubscribeStreamSnapshot(string, string) (*session.StreamSub, *session.Snapshot, error) {
+	f.mu.Lock()
+	f.order = append(f.order, "subscribe")
+	snap := f.snap
+	f.mu.Unlock()
+	if snap == nil {
+		snap = &session.Snapshot{Cols: 80, Rows: 24}
+	}
+	return &session.StreamSub{C: f.stream, Close: func() {}}, snap, nil
+}
+func (f *fakeSvc) Wait(context.Context, session.WaitParams) (session.WaitResult, error) {
+	return session.WaitResult{}, session.ErrInvalid
 }
 func (f *fakeSvc) SubscribeEvents(string, session.EventFilter) (*session.EventSub, error) {
 	return nil, session.ErrInvalid
@@ -142,7 +159,7 @@ func TestDetachInputResizeOutput(t *testing.T) {
 		res <- Run(context.Background(), c, "s1", Options{Stdin: pr, Stdout: out, Terminal: tm, PollInterval: 10 * time.Millisecond})
 	}()
 	f.stream <- session.StreamItem{Data: []byte("hello\x1b[1m")}
-	waitFor(t, "output", func() bool { return out.String() == "hello\x1b[1m" })
+	waitFor(t, "output", func() bool { return out.String() == string(Repaint(&wire.Snapshot{Cols: 80, Rows: 24}))+"hello\x1b[1m" })
 	waitFor(t, "initial resize", func() bool { _, r := f.snapshot(); return len(r) == 1 && r[0] == [2]int{100, 24} })
 	tm.setCols(120)
 	waitFor(t, "resize", func() bool { _, r := f.snapshot(); return len(r) == 2 && r[1] == [2]int{120, 24} })
@@ -192,7 +209,7 @@ func TestSessionExit(t *testing.T) {
 	if err := <-res; err != nil {
 		t.Fatal(err)
 	}
-	if s := out.String(); !bytes.Contains([]byte(s), []byte("[session exited]")) || !bytes.HasPrefix([]byte(s), []byte("bye")) {
+	if s := out.String(); !bytes.Contains([]byte(s), []byte("[session exited]")) || !strings.Contains(s, "bye") {
 		t.Fatalf("out %q", s)
 	}
 	if tm.restoredCount() != 1 {
@@ -214,5 +231,51 @@ func TestContextCancelRestores(t *testing.T) {
 	}
 	if tm.restoredCount() != 1 {
 		t.Fatal("not restored")
+	}
+}
+
+func TestRepaint(t *testing.T) {
+	if Repaint(nil) != nil {
+		t.Fatal("nil snapshot")
+	}
+	got := string(Repaint(&wire.Snapshot{Cols: 10, Rows: 3, CursorX: 4, CursorY: 1, Lines: []string{"one", "", "th\x1bree"}}))
+	want := "\x1b[2J\x1b[H" + "one\r\n\r\nthree" + "\x1b[2;5H"
+	if got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+	// only as many rows as the snapshot has
+	if got := string(Repaint(&wire.Snapshot{Cols: 10, Rows: 2, Lines: []string{"a", "b", "extra"}})); got != "\x1b[2J\x1b[Ha\r\nb\x1b[1;1H" {
+		t.Fatalf("%q", got)
+	}
+	if got := string(Repaint(&wire.Snapshot{})); got != "\x1b[2J\x1b[H\x1b[1;1H" {
+		t.Fatalf("%q", got)
+	}
+}
+
+func TestRepaintBeforeLiveNoLossNoDup(t *testing.T) {
+	f, c := env(t)
+	f.snap = &session.Snapshot{Cols: 100, Rows: 2, CursorX: 3, CursorY: 1, Lines: []string{"$ ls", "ab"}}
+	tm := &fakeTerm{tty: true, cols: 100}
+	pr, _ := io.Pipe()
+	out := &lockedBuf{}
+	res := make(chan error, 1)
+	// live bytes that arrive right after the snapshot, split across chunks
+	for _, p := range []string{"X", "Y\x1b[0m", "Z"} {
+		f.stream <- session.StreamItem{Data: []byte(p)}
+	}
+	close(f.stream)
+	go func() { res <- Run(context.Background(), c, "s1", Options{Stdin: pr, Stdout: out, Terminal: tm}) }()
+	if err := <-res; err != nil {
+		t.Fatal(err)
+	}
+	want := "\x1b[2J\x1b[H$ ls\r\nab\x1b[2;4H" + "XY\x1b[0mZ" + "\r\n[session exited]\r\n"
+	if got := out.String(); got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+	f.mu.Lock()
+	order := append([]string(nil), f.order...)
+	f.mu.Unlock()
+	if len(order) < 2 || order[0] != "resize" || order[1] != "subscribe" {
+		t.Fatalf("resize must precede the snapshot subscribe: %v", order)
 	}
 }

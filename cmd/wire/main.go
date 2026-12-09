@@ -2,8 +2,14 @@
 package main
 
 import (
+	"encoding/json"
+	"flag"
 	"fmt"
 	"os"
+	"runtime"
+
+	"github.com/jerrybalmer1/parallel.wire/internal/proto"
+	"github.com/jerrybalmer1/parallel.wire/wire"
 )
 
 var version = "dev"
@@ -14,6 +20,7 @@ commands:
   daemon   run the wire daemon (owns sessions, serves the JSON-RPC socket)
   run      run a command in a new session; relay its output, exit with its exit code
   events   print a session's events as NDJSON
+  wait     wait until a pty screen shows text / is stable / changed, or a session exited
   attach   attach a terminal to a pty session (or --new / --list)
   emit     write events from stdin to $WIRE_EVENT_FD
   shim     run the remote shim (internal; speaks the wire protocol on stdio, linux only)
@@ -22,6 +29,27 @@ commands:
 
 Run "wire <command> -h" for command flags.
 `
+
+// runVersion prints "wire <version>", or with --json one line of
+// wire.VersionInfo.
+func runVersion(args []string) int {
+	fs := flag.NewFlagSet("version", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "print one line of JSON: version, proto_version, os, arch")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintln(os.Stderr, "usage: wire version [--json]")
+		return 2
+	}
+	if *asJSON {
+		b, _ := json.Marshal(wire.VersionInfo{Version: version, ProtoVersion: proto.Version, OS: runtime.GOOS, Arch: runtime.GOARCH})
+		fmt.Println(string(b))
+		return 0
+	}
+	fmt.Println("wire", version)
+	return 0
+}
 
 func main() { os.Exit(run(os.Args[1:])) }
 
@@ -45,9 +73,10 @@ func run(args []string) int {
 		return runAttach(rest)
 	case "emit":
 		return runEmitCmd(rest)
+	case "wait":
+		return runWait(rest)
 	case "version", "--version", "-v":
-		fmt.Println("wire", version)
-		return 0
+		return runVersion(rest)
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 		return 0

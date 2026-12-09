@@ -17,7 +17,7 @@ import (
 	"github.com/jerrybalmer1/parallel.wire/wire"
 )
 
-const runUsage = "usage: wire run [--socket P] [--pty [--cols N --rows N]] [--id ID] -- CMD ARGS..."
+const runUsage = "usage: wire run [--socket P] [--pty [--cols N --rows N]] [--id ID] [--record-output=BOOL] [--record-input=BOOL] [--record-events=BOOL] -- CMD ARGS..."
 
 // drainTimeout bounds how long run waits for the output streams to end after
 // the session ended.
@@ -30,6 +30,7 @@ type runOptions struct {
 	id         string
 	argv       []string
 	env        []string
+	record     *wire.RecordOptions // nil: daemon defaults
 
 	stdin    io.Reader
 	stdinTTY bool
@@ -46,6 +47,9 @@ func runRun(args []string) int {
 	cols := fs.Int("cols", 0, "pty columns (default: current terminal size or 80)")
 	rows := fs.Int("rows", 0, "pty rows (default: current terminal size or 24)")
 	id := fs.String("id", "", "session id (default: generated)")
+	recOut := fs.Bool("record-output", true, "record this session's output (default: the daemon's setting)")
+	recIn := fs.Bool("record-input", false, "record this session's input (default: the daemon's setting)")
+	recEv := fs.Bool("record-events", true, "record this session's events (default: the daemon's setting)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -62,6 +66,7 @@ func runRun(args []string) int {
 		fmt.Fprintln(os.Stderr, "wire run: --cols/--rows must be positive")
 		return 2
 	}
+	record := recordFromFlags(fs, *recOut, *recIn, *recEv)
 	if *socket == "" {
 		*socket = wire.DefaultSocketPath()
 	}
@@ -74,7 +79,7 @@ func runRun(args []string) int {
 	}
 	defer c.Close()
 
-	o := runOptions{pty: *pty, cols: *cols, rows: *rows, id: *id, argv: argv,
+	o := runOptions{pty: *pty, cols: *cols, rows: *rows, id: *id, argv: argv, record: record,
 		stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr}
 	stdinTerm := attach.OSTerminal{F: os.Stdin}
 	o.stdinTTY = stdinTerm.IsTerminal()
@@ -98,6 +103,33 @@ func runRun(args []string) int {
 	return execRun(ctx, c, o)
 }
 
+// recordFromFlags builds CreateParams.Record from the record flags that were
+// given explicitly on the command line (flag.Visit); nil if none was.
+func recordFromFlags(fs *flag.FlagSet, out, in, ev bool) *wire.RecordOptions {
+	var r *wire.RecordOptions
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "record-output":
+			r = orNew(r)
+			r.Output = wire.Bool(out)
+		case "record-input":
+			r = orNew(r)
+			r.Input = wire.Bool(in)
+		case "record-events":
+			r = orNew(r)
+			r.Events = wire.Bool(ev)
+		}
+	})
+	return r
+}
+
+func orNew(r *wire.RecordOptions) *wire.RecordOptions {
+	if r == nil {
+		return &wire.RecordOptions{}
+	}
+	return r
+}
+
 // terminalSize is the size of stdout's (else stdin's) terminal, 80x24 if none.
 func terminalSize() (int, int) {
 	for _, f := range []*os.File{os.Stdout, os.Stdin} {
@@ -117,7 +149,7 @@ func execRun(ctx context.Context, c *wire.Client, o runOptions) int {
 		fmt.Fprintf(o.stderr, "wire run: "+format+"\n", a...)
 		return 1
 	}
-	p := wire.CreateParams{ID: o.id, Kind: wire.KindExec, Argv: o.argv, Env: o.env, Paused: true}
+	p := wire.CreateParams{ID: o.id, Kind: wire.KindExec, Argv: o.argv, Env: o.env, Paused: true, Record: o.record}
 	if o.pty {
 		p.Kind, p.Cols, p.Rows = wire.KindPTY, o.cols, o.rows
 	}

@@ -71,7 +71,7 @@ func TestSSHStub(t *testing.T) {
 }
 
 func TestPodmanMissingRuntime(t *testing.T) {
-	if _, err := NewPodman("c", "", "/nonexistent-runtime").Start(context.Background()); err == nil {
+	if _, err := NewContainer("c", "", "/nonexistent-runtime").Start(context.Background()); err == nil {
 		t.Fatal("want error")
 	}
 }

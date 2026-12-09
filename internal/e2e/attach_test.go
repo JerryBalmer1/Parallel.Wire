@@ -107,7 +107,9 @@ func TestAttachDetachReattach(t *testing.T) {
 	}
 
 	b := startAttach(t, "--socket", e.sock, id)
-	time.Sleep(500 * time.Millisecond)
+	// Snapshot-first re-attach: the previous screen is repainted at once. This
+	// attach client is a new terminal, so ATTACH_3 can only come from the repaint.
+	b.waitFor("ATTACH_3")
 	b.f.WriteString("echo AGAIN_$((2+2))\n")
 	b.waitFor("AGAIN_4")
 	b.f.WriteString("exit\n")
